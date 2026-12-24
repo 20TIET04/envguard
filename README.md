@@ -1,6 +1,32 @@
 # envguard
 
+[![CI](https://github.com/20TIET04/envguard/actions/workflows/ci.yml/badge.svg)](https://github.com/20TIET04/envguard/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A fast, lightweight Go CLI tool that scans repositories for leaked secrets and configuration hygiene issues before you push to GitHub.
+
+## Sample Output
+
+```text
+$ envguard scan .
+✗ Found 3 issue(s):
+
+1. [HIGH] HYGIENE-ENV-NOT-IGNORED (.gitignore)
+   Detail : .env file exists in project but is not listed in .gitignore
+   Match  : .env
+   Fix    : Add '.env' to your .gitignore file before committing.
+
+2. [HIGH] HYGIENE-DOCKER-PRIVILEGED (docker-compose.yml:4)
+   Detail : Docker container is configured with privileged: true
+   Match  : privileged: true
+   Fix    : Remove 'privileged: true' and grant only specific Linux capabilities if needed.
+
+3. [CRITICAL] OPENAI-API-KEY (.env:2)
+   Detail : OpenAI API Key detected
+   Match  : sk-p****F1gH
+   Fix    : Move this secret to an ignored .env file or secret manager and rotate the key.
+```
 
 ## Features
 
