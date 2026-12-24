@@ -1,0 +1,4 @@
+envguard
+envguard.exe
+*.out
+.DS_Store

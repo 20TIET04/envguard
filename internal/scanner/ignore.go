@@ -1,0 +1,73 @@
+package scanner
+
+import (
+	"bufio"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+type IgnoreMatcher struct {
+	patterns []string
+}
+
+func LoadIgnoreMatcher(root string) *IgnoreMatcher {
+	m := &IgnoreMatcher{}
+	ignorePath := filepath.Join(root, ".envguardignore")
+	f, err := os.Open(ignorePath)
+	if err != nil {
+		return m
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(filepath.ToSlash(line), "./")
+		m.patterns = append(m.patterns, line)
+	}
+	return m
+}
+
+func (m *IgnoreMatcher) Match(relPath string) bool {
+	if m == nil || len(m.patterns) == 0 {
+		return false
+	}
+	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	base := path.Base(rel)
+	segments := strings.Split(rel, "/")
+
+	for _, p := range m.patterns {
+		if strings.HasSuffix(p, "/") {
+			dir := strings.TrimSuffix(p, "/")
+			if rel == dir || strings.HasPrefix(rel, dir+"/") {
+				return true
+			}
+			continue
+		}
+
+		if rel == p || strings.HasPrefix(rel, p+"/") {
+			return true
+		}
+
+		if ok, _ := path.Match(p, rel); ok {
+			return true
+		}
+
+		if !strings.Contains(p, "/") {
+			if ok, _ := path.Match(p, base); ok {
+				return true
+			}
+			for _, seg := range segments {
+				if ok, _ := path.Match(p, seg); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
