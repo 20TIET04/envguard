@@ -30,14 +30,14 @@ $ envguard scan .
 
 ## Features
 
-- **Secret Scanning:** Detects AWS, GitHub, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens, private keys, and database URLs with embedded credentials — plus Shannon Entropy analysis for unknown high-entropy secrets.
+- **Secret Scanning (19 Rules + Entropy):** Detects AWS (Access/Temp/Secret keys), GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP URLs with embedded credentials — plus multi-secret line scanning, UTF-16 decoding, and Shannon Entropy analysis with placeholder filtering.
 - **Config Hygiene Checks:**
   - Ensures `.env` files are listed in `.gitignore`.
-  - Flags unsafe `DEBUG=true` settings in unignored `.env` files.
+  - Flags unsafe `DEBUG=true` settings in unignored or staged `.env` files.
   - Detects key drift between `.env` and `.env.example`.
   - Audits `docker-compose.yml` for `privileged: true`, mounted `docker.sock`, and weak/default passwords.
-- **Automatic Git Protection:** One command (`envguard init`) installs a `pre-commit` hook that scans only staged files and blocks leaks automatically.
-- **Safe Output & CI Ready:** Automatically redacts matched secrets in terminal output, supports `--json`, configurable `--fail-on` severity thresholds, inline `envguard:ignore` comments, and `.envguardignore`.
+- **Automatic Git Protection:** `envguard init` installs a `pre-commit` hook (with automatic `.bak` backup on `--force` and warnings for global `core.hooksPath`). `envguard scan --staged` inspects only the Git index, decoupled from unstaged working-directory files, while safely skipping submodules.
+- **Safe Output & CI/CD Ready:** Strictly redacts matched secrets and weak passwords across all outputs, supports `--json` and **SARIF 2.1.0 (`--sarif`)** for GitHub Code Scanning, configurable `--fail-on` severity thresholds, comment-only inline ignores, and `.envguardignore`.
 
 ## Installation
 
@@ -61,23 +61,32 @@ go build -o envguard .
 # Scan the current repository
 envguard scan .
 
-# Scan only Git staged files
+# Scan only Git staged files (Git index only)
 envguard scan --staged
 
 # Output results as JSON (for CI/CD pipelines)
 envguard scan --json .
 
+# Output results as SARIF 2.1.0 (for GitHub Code Scanning)
+envguard scan --sarif . > envguard.sarif
+
 # Fail only on high or critical findings
 envguard scan --fail-on high .
 
-# Install automatic Git pre-commit hook
+# Install automatic Git pre-commit hook (use --force to overwrite with backup)
 envguard init
 ```
 
 ## Ignoring False Positives
 
-- **Single line:** Append `envguard:ignore` as a comment on the line.
-- **Files or directories:** Add glob patterns to a `.envguardignore` file at the repository root:
+- **Single line (comment-only):** Append `envguard:ignore` inside an actual comment (`#`, `//`, `/* */`, `--`, or `<!-- -->`). Directives inside string literals are ignored to prevent accidental or intentional bypasses.
+- **Rule-scoped ignore:** Suppress only a specific rule on a line without disabling other checks:
+
+```text
+TOKEN="not_a_real_secret_value_12345" # envguard:ignore:HIGH-ENTROPY-SECRET
+```
+
+- **Files or directories:** Add glob patterns to a `.envguardignore` file at the repository root. Broad wildcard or directory patterns will **not** hide sensitive `.env` files unless the filename is listed explicitly:
 
 ```text
 fixtures/
