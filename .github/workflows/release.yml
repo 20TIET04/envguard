@@ -20,31 +20,34 @@ jobs:
         with:
           go-version: stable
 
-      - name: Run unit tests
-        run: go test -v ./...
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -v ./...
 
       - name: Build release binaries
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME}"
+          LDFLAGS="-s -w -X github.com/20TIET04/envguard/cmd.Version=${VERSION}"
 
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/envguard .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_linux_amd64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/envguard .
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_linux_arm64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/envguard .
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_darwin_amd64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/envguard .
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_darwin_arm64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/envguard.exe .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard.exe .
           (cd dist && zip -q "envguard_${VERSION}_windows_amd64.zip" envguard.exe)
           rm dist/envguard.exe
 

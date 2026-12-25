@@ -26,7 +26,7 @@ var ignoredDirs = map[string]bool{
 	".venv":        true,
 }
 
-const maxFileSizeBytes = 1 << 20
+const maxFileSizeBytes = 5 << 20
 
 // WarningWriter receives non-fatal scan warnings (such as skipped oversized files).
 var WarningWriter io.Writer = os.Stderr
@@ -42,6 +42,34 @@ type fileEntry struct {
 func warnf(format string, args ...any) {
 	if WarningWriter != nil {
 		fmt.Fprintf(WarningWriter, "warning: "+format+"\n", args...)
+	}
+}
+
+func isOversizedBinaryFile(fullPath string) (bool, error) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	buf := make([]byte, 512)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, err
+	}
+	_, isBin := prepareTextContent(buf[:n])
+	return isBin, nil
+}
+
+func oversizedFileFinding(relPath string, size int64) Finding {
+	return Finding{
+		File:        relPath,
+		Line:        0,
+		RuleID:      "SCAN-FILE-TOO-LARGE",
+		Description: fmt.Sprintf("Text file exceeds %d byte scan limit and was not scanned", maxFileSizeBytes),
+		Match:       fmt.Sprintf("%d bytes", size),
+		Severity:    SeverityMedium,
+		FixHint:     "Review this large text file for secrets, split it, or add it explicitly to .envguardignore if safe.",
 	}
 }
 
@@ -66,8 +94,14 @@ func ScanDir(root string) ([]Finding, error) {
 		}
 
 		if d.IsDir() {
-			if path != root && ignoredDirs[d.Name()] {
-				return filepath.SkipDir
+			if path != root {
+				if ignoredDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				// Skip git submodules and nested git repositories so git check-ignore does not fail with exit 128.
+				if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -112,7 +146,16 @@ func ScanDir(root string) ([]Finding, error) {
 		}
 
 		if e.size > maxFileSizeBytes {
+			isBin, err := isOversizedBinaryFile(e.fullPath)
+			if err != nil {
+				scanErrs = append(scanErrs, fmt.Errorf("failed to inspect %s: %w", e.relPath, err))
+				continue
+			}
+			if isBin {
+				continue
+			}
 			warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			findings = append(findings, oversizedFileFinding(e.relPath, e.size))
 			continue
 		}
 
@@ -190,7 +233,15 @@ func ScanStaged(dir string) ([]Finding, error) {
 			continue
 		}
 		if len(content) > maxFileSizeBytes {
+			sample := content
+			if len(sample) > 512 {
+				sample = sample[:512]
+			}
+			if _, isBin := prepareTextContent(sample); isBin {
+				continue
+			}
 			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, len(content), maxFileSizeBytes)
+			findings = append(findings, oversizedFileFinding(relPath, int64(len(content))))
 			continue
 		}
 
@@ -258,7 +309,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 				if secret == "" {
 					continue
 				}
-				if rule.ID == "OPENAI-API-KEY" && strings.HasPrefix(secret, "sk-ant-") {
+				if rule.ID == "OPENAI-API-KEY" && (strings.HasPrefix(secret, "sk-ant-") || !hasDigitOrUpper(secret)) {
 					continue
 				}
 				findings = append(findings, Finding{
@@ -315,14 +366,6 @@ func shouldIgnoreRule(line, ruleID string) bool {
 	return ignoredRules[strings.ToUpper(ruleID)]
 }
 
-// parseIgnoreDirective only accepts envguard:ignore inside an actual comment outside string literals.
-// Supported forms:
-//
-//	# envguard:ignore
-//	// envguard:ignore:RULE-ID,OTHER-RULE
-//	/* envguard:ignore */
-//	<!-- envguard:ignore -->
-//	-- envguard:ignore
 func parseIgnoreDirective(line string) (bool, map[string]bool) {
 	inSingle := false
 	inDouble := false
@@ -355,19 +398,16 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			continue
 		}
 
-		// Line comment: # (must be at start or preceded by whitespace)
 		if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 			return matchIgnoreCommentBody(line[i+1:])
 		}
 
-		// Line comment: // (must not be part of scheme://)
 		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			if i == 0 || line[i-1] != ':' {
 				return matchIgnoreCommentBody(line[i+2:])
 			}
 		}
 
-		// Block comment: /* ... */
 		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
 			end := strings.Index(line[i+2:], "*/")
 			if end != -1 {
@@ -381,7 +421,6 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			return matchIgnoreCommentBody(line[i+2:])
 		}
 
-		// HTML/XML comment: <!-- ... -->
 		if ch == '<' && strings.HasPrefix(line[i:], "<!--") {
 			end := strings.Index(line[i+4:], "-->")
 			if end != -1 {
@@ -395,7 +434,6 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			return matchIgnoreCommentBody(line[i+4:])
 		}
 
-		// SQL comment: -- (preceded by start/whitespace, followed by whitespace)
 		if ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
 			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
 				return matchIgnoreCommentBody(line[i+2:])
@@ -428,8 +466,6 @@ func matchIgnoreCommentBody(body string) (bool, map[string]bool) {
 	return false, rules
 }
 
-// prepareTextContent decodes UTF-16 text (with or without BOM) to UTF-8 and
-// reports whether the remaining raw data should be treated as binary.
 func prepareTextContent(data []byte) ([]byte, bool) {
 	if len(data) >= 2 {
 		if data[0] == 0xFF && data[1] == 0xFE {

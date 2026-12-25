@@ -30,13 +30,14 @@ $ envguard scan .
 
 ## Features
 
-- **Secret Scanning (19 Rules + Entropy):** Detects AWS (Access/Temp/Secret keys), GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP URLs with embedded credentials — plus multi-secret line scanning, UTF-16 decoding, and Shannon Entropy analysis with placeholder filtering.
-- **Config Hygiene Checks:**
+- **Secret Scanning (23 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP/Redis URLs (including password-only URLs) — plus multi-secret line scanning, UTF-16 decoding, and dual-threshold Shannon Entropy (for both hex and mixed secrets) with placeholder filtering.
+- **Config Hygiene & Scan Integrity:**
   - Ensures `.env` files are listed in `.gitignore`.
   - Flags unsafe `DEBUG=true` settings in unignored or staged `.env` files.
   - Detects key drift between `.env` and `.env.example`.
-  - Audits `docker-compose.yml` for `privileged: true`, mounted `docker.sock`, and weak/default passwords.
-- **Automatic Git Protection:** `envguard init` installs a `pre-commit` hook (with automatic `.bak` backup on `--force` and warnings for global `core.hooksPath`). `envguard scan --staged` inspects only the Git index, decoupled from unstaged working-directory files, while safely skipping submodules.
+  - Audits `docker-compose.yml` for `privileged: true`, `network_mode: host`, mounted `docker.sock`, and weak/default passwords.
+  - Flags oversized text files (>5MB) with `SCAN-FILE-TOO-LARGE` instead of silently bypassing them, while safely skipping binary files and Git submodules.
+- **Automatic Git Protection:** `envguard init` installs a `pre-commit` hook (with automatic `.bak` backup on `--force` and warnings for global `core.hooksPath`). `envguard scan --staged` inspects only the Git index, decoupled from unstaged working-directory files.
 - **Safe Output & CI/CD Ready:** Strictly redacts matched secrets and weak passwords across all outputs, supports `--json` and **SARIF 2.1.0 (`--sarif`)** for GitHub Code Scanning, configurable `--fail-on` severity thresholds, comment-only inline ignores, and `.envguardignore`.
 
 ## Installation
@@ -75,6 +76,9 @@ envguard scan --fail-on high .
 
 # Install automatic Git pre-commit hook (use --force to overwrite with backup)
 envguard init
+
+# Print installed version
+envguard version
 ```
 
 ## Ignoring False Positives

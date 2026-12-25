@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	dockerPrivilegedPattern = regexp.MustCompile(`(?i)^\s*privileged\s*:\s*true\b`)
-	weakPasswordPattern     = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)\s*([:=])\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(\s|$)`)
+	dockerPrivilegedPattern  = regexp.MustCompile(`(?i)^\s*privileged\s*:\s*true\b`)
+	dockerHostNetworkPattern = regexp.MustCompile(`(?i)^\s*network_mode\s*:\s*["']?host["']?\b`)
+	weakPasswordPattern      = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)["']?\s*([:=])\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(?:[,;\s]|$)`)
 )
 
 func CheckConfigHygiene(root string) ([]Finding, error) {
@@ -124,6 +125,18 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 				Match:       "privileged: true",
 				Severity:    SeverityHigh,
 				FixHint:     "Remove 'privileged: true' and grant only specific Linux capabilities if needed.",
+			})
+		}
+
+		if dockerHostNetworkPattern.MatchString(line) && !shouldIgnoreRule(line, "HYGIENE-DOCKER-HOST-NETWORK") {
+			findings = append(findings, Finding{
+				File:        displayPath,
+				Line:        lineNum,
+				RuleID:      "HYGIENE-DOCKER-HOST-NETWORK",
+				Description: "Docker container uses host networking (network_mode: host)",
+				Match:       "network_mode: host",
+				Severity:    SeverityMedium,
+				FixHint:     "Use an isolated bridge network and expose only required ports.",
 			})
 		}
 
@@ -267,7 +280,6 @@ func checkUnsafeEnvFlagsReader(r io.Reader, displayPath string) ([]Finding, erro
 			continue
 		}
 
-		// Strip trailing inline comment before evaluating DEBUG value
 		if idx := strings.Index(line, " #"); idx != -1 {
 			line = strings.TrimSpace(line[:idx])
 		}

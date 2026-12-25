@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 type Severity string
@@ -64,50 +65,57 @@ func DefaultRules() []Rule {
 		{
 			ID:          "AWS-ACCESS-KEY",
 			Description: "AWS Access Key ID detected",
-			Pattern:     regexp.MustCompile(`(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}`),
+			Pattern:     regexp.MustCompile(`\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "AWS-SECRET-KEY",
 			Description: "AWS Secret Access Key detected",
-			Pattern:     regexp.MustCompile(`(?i)aws[_-]?secret[_-]?(?:access[_-]?)?key\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?`),
+			Pattern:     regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?`),
+			Severity:    SeverityCritical,
+			SecretGroup: 1,
+		},
+		{
+			ID:          "AZURE-STORAGE-KEY",
+			Description: "Azure Storage Account Key detected",
+			Pattern:     regexp.MustCompile(`AccountKey=([A-Za-z0-9+/]{86}==)`),
 			Severity:    SeverityCritical,
 			SecretGroup: 1,
 		},
 		{
 			ID:          "GITHUB-TOKEN",
 			Description: "GitHub Personal Access Token detected",
-			Pattern:     regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59}`),
+			Pattern:     regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59})\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "GITLAB-TOKEN",
 			Description: "GitLab Personal Access Token detected",
-			Pattern:     regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
+			Pattern:     regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "ANTHROPIC-API-KEY",
 			Description: "Anthropic (Claude) API Key detected",
-			Pattern:     regexp.MustCompile(`sk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}`),
+			Pattern:     regexp.MustCompile(`\bsk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "OPENAI-API-KEY",
 			Description: "OpenAI API Key detected",
-			Pattern:     regexp.MustCompile(`sk-(proj-)?[A-Za-z0-9_-]{32,}`),
+			Pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "GOOGLE-API-KEY",
 			Description: "Google / Firebase API Key detected",
-			Pattern:     regexp.MustCompile(`AIza[0-9A-Za-z\-_]{35}`),
+			Pattern:     regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`),
 			Severity:    SeverityHigh,
 		},
 		{
 			ID:          "STRIPE-SECRET-KEY",
 			Description: "Stripe Live Secret Key detected",
-			Pattern:     regexp.MustCompile(`(sk|rk)_live_[0-9a-zA-Z]{24,}`),
+			Pattern:     regexp.MustCompile(`\b(?:sk|rk)_live_[0-9a-zA-Z]{24,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -119,7 +127,7 @@ func DefaultRules() []Rule {
 		{
 			ID:          "SLACK-TOKEN",
 			Description: "Slack API Token detected",
-			Pattern:     regexp.MustCompile(`xox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}`),
+			Pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -137,37 +145,55 @@ func DefaultRules() []Rule {
 		{
 			ID:          "NPM-TOKEN",
 			Description: "npm Access Token detected",
-			Pattern:     regexp.MustCompile(`npm_[A-Za-z0-9]{36}`),
+			Pattern:     regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "PYPI-TOKEN",
 			Description: "PyPI API Token detected",
-			Pattern:     regexp.MustCompile(`pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}`),
+			Pattern:     regexp.MustCompile(`\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "HUGGINGFACE-TOKEN",
 			Description: "Hugging Face Access Token detected",
-			Pattern:     regexp.MustCompile(`hf_[A-Za-z0-9]{30,}`),
+			Pattern:     regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "SENDGRID-API-KEY",
 			Description: "SendGrid API Key detected",
-			Pattern:     regexp.MustCompile(`SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}`),
+			Pattern:     regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`),
+			Severity:    SeverityCritical,
+		},
+		{
+			ID:          "DIGITALOCEAN-TOKEN",
+			Description: "DigitalOcean Access Token detected",
+			Pattern:     regexp.MustCompile(`\bdo[por]_v1_[a-f0-9]{64}\b`),
+			Severity:    SeverityCritical,
+		},
+		{
+			ID:          "POSTMAN-API-KEY",
+			Description: "Postman API Key detected",
+			Pattern:     regexp.MustCompile(`\bPMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34}\b`),
+			Severity:    SeverityCritical,
+		},
+		{
+			ID:          "SHOPIFY-TOKEN",
+			Description: "Shopify Access Token detected",
+			Pattern:     regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "JWT-TOKEN",
 			Description: "Hardcoded JSON Web Token (JWT) detected",
-			Pattern:     regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+			Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
 			Severity:    SeverityHigh,
 		},
 		{
 			ID:          "DATABASE-URL-SECRET",
 			Description: "Database connection string with embedded credentials detected",
-			Pattern:     regexp.MustCompile(`(?i)(postgres|postgresql|mysql|mongodb(\+srv)?|redis|amqp|amqps)://[^:\s"'/]+:[^@\s"'/]+@[^\s"'/]+`),
+			Pattern:     regexp.MustCompile(`(?i)(postgres|postgresql|mysql|mariadb|mongodb(\+srv)?|rediss?|amqp|amqps)://[^:\s"'/]*:[^@\s"'/]+@[^\s"'/]+`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -180,7 +206,7 @@ func DefaultRules() []Rule {
 }
 
 var (
-	suspiciousAssignPattern = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|auth)\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{20,})["']?`)
+	suspiciousAssignPattern = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)(?:[_-][A-Za-z0-9_-]*)?|(?:[A-Za-z0-9_-]*[_-])?auth(?:[_-][A-Za-z0-9_-]*)?)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{20,})["']?`)
 	placeholderMarkers      = []string{
 		"your_api_key", "your-api-key", "your_secret", "your-secret",
 		"your_token", "your-token", "placeholder", "changeme",
@@ -198,20 +224,51 @@ func isLikelyPlaceholder(val string) bool {
 	return false
 }
 
+func isHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDigitOrUpper(s string) bool {
+	for _, r := range s {
+		if unicode.IsDigit(r) || unicode.IsUpper(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func DetectHighEntropySecrets(line string) []string {
 	allMatches := suspiciousAssignPattern.FindAllStringSubmatch(line, -1)
 	var secrets []string
 	seen := make(map[string]bool)
 
 	for _, matches := range allMatches {
-		if len(matches) < 3 {
+		if len(matches) < 2 {
 			continue
 		}
-		val := matches[2]
+		val := matches[1]
 		if seen[val] || isLikelyPlaceholder(val) {
 			continue
 		}
-		if ShannonEntropy(val) >= 4.2 {
+
+		entropy := ShannonEntropy(val)
+		isSecret := false
+		if isHexString(val) {
+			isSecret = len(val) >= 24 && entropy >= 3.2
+		} else {
+			isSecret = entropy >= 4.1
+		}
+
+		if isSecret {
 			seen[val] = true
 			secrets = append(secrets, val)
 		}

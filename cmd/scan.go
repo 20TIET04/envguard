@@ -9,8 +9,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const appVersion = "1.2.0"
-
 var (
 	stagedOnly  bool
 	jsonOutput  bool
@@ -20,7 +18,7 @@ var (
 
 func renderFindings(findings []scanner.Finding) error {
 	if sarifOutput {
-		if err := output.PrintSARIF(findings, appVersion); err != nil {
+		if err := output.PrintSARIF(findings, Version); err != nil {
 			return fmt.Errorf("failed to encode sarif: %w", err)
 		}
 		return nil
