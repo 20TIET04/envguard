@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf16"
 
@@ -29,6 +30,8 @@ const maxFileSizeBytes = 1 << 20
 
 // WarningWriter receives non-fatal scan warnings (such as skipped oversized files).
 var WarningWriter io.Writer = os.Stderr
+
+var ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
 
 type fileEntry struct {
 	fullPath string
@@ -142,6 +145,8 @@ func ScanDir(root string) ([]Finding, error) {
 	return findings, errors.Join(scanErrs...)
 }
 
+// ScanStaged scans only content currently staged in the Git index,
+// decoupled from unstaged working-directory files.
 func ScanStaged(dir string) ([]Finding, error) {
 	repoRoot, err := gitutil.RepoRoot(dir)
 	if err != nil {
@@ -158,18 +163,13 @@ func ScanStaged(dir string) ([]Finding, error) {
 	var findings []Finding
 	var scanErrs []error
 
-	hygieneFindings, hErr := CheckConfigHygiene(repoRoot)
-	findings = append(findings, hygieneFindings...)
-	if hErr != nil {
-		scanErrs = append(scanErrs, hErr)
-	}
-
 	for _, relPath := range files {
 		if matcher.Match(relPath) {
 			continue
 		}
 
-		if IsSensitiveEnvFile(relPath) {
+		isSensitiveEnv := IsSensitiveEnvFile(relPath)
+		if isSensitiveEnv {
 			findings = append(findings, Finding{
 				File:        relPath,
 				Line:        0,
@@ -197,6 +197,14 @@ func ScanStaged(dir string) ([]Finding, error) {
 		text, isBin := prepareTextContent(content)
 		if isBin {
 			continue
+		}
+
+		if isSensitiveEnv {
+			envFindings, envErr := checkUnsafeEnvFlagsReader(bytes.NewReader(text), relPath)
+			findings = append(findings, envFindings...)
+			if envErr != nil {
+				scanErrs = append(scanErrs, envErr)
+			}
 		}
 
 		if IsDockerComposeFile(relPath) {
@@ -228,14 +236,29 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 		lineNum++
 		line := sc.Text()
 
-		if strings.Contains(line, "envguard:ignore") {
+		ignoreAll, ignoredRules := parseIgnoreDirective(line)
+		if ignoreAll {
 			continue
 		}
 
-		matchedByRule := false
+		var matchedSecrets []string
 		for _, rule := range rules {
-			if match := rule.Pattern.FindString(line); match != "" {
-				if rule.ID == "OPENAI-API-KEY" && strings.HasPrefix(match, "sk-ant-") {
+			if ignoredRules[rule.ID] {
+				continue
+			}
+			allMatches := rule.Pattern.FindAllStringSubmatch(line, -1)
+			for _, m := range allMatches {
+				if len(m) == 0 {
+					continue
+				}
+				secret := m[0]
+				if rule.SecretGroup > 0 && rule.SecretGroup < len(m) {
+					secret = m[rule.SecretGroup]
+				}
+				if secret == "" {
+					continue
+				}
+				if rule.ID == "OPENAI-API-KEY" && strings.HasPrefix(secret, "sk-ant-") {
 					continue
 				}
 				findings = append(findings, Finding{
@@ -243,16 +266,19 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 					Line:        lineNum,
 					RuleID:      rule.ID,
 					Description: rule.Description,
-					Match:       Redact(match),
+					Match:       Redact(secret),
 					Severity:    rule.Severity,
 					FixHint:     "Move this secret to an ignored .env file or secret manager and rotate the key.",
 				})
-				matchedByRule = true
+				matchedSecrets = append(matchedSecrets, secret)
 			}
 		}
 
-		if !matchedByRule {
-			if secret, ok := DetectHighEntropySecret(line); ok {
+		if !ignoredRules["HIGH-ENTROPY-SECRET"] {
+			for _, secret := range DetectHighEntropySecrets(line) {
+				if isCoveredByRuleMatch(secret, matchedSecrets) {
+					continue
+				}
 				findings = append(findings, Finding{
 					File:        displayPath,
 					Line:        lineNum,
@@ -260,7 +286,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 					Description: "Potential hardcoded secret detected via high entropy",
 					Match:       Redact(secret),
 					Severity:    SeverityHigh,
-					FixHint:     "Verify if this is a real secret; if safe, append '// envguard:ignore' to the line.",
+					FixHint:     "Verify if this is a real secret; if safe, append '// envguard:ignore:HIGH-ENTROPY-SECRET' in a comment.",
 				})
 			}
 		}
@@ -270,6 +296,136 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 		return findings, fmt.Errorf("error scanning %s (line %d): %w", displayPath, lineNum+1, err)
 	}
 	return findings, nil
+}
+
+func isCoveredByRuleMatch(candidate string, matched []string) bool {
+	for _, m := range matched {
+		if m == candidate || strings.Contains(m, candidate) || strings.Contains(candidate, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldIgnoreRule(line, ruleID string) bool {
+	ignoreAll, ignoredRules := parseIgnoreDirective(line)
+	if ignoreAll {
+		return true
+	}
+	return ignoredRules[strings.ToUpper(ruleID)]
+}
+
+// parseIgnoreDirective only accepts envguard:ignore inside an actual comment outside string literals.
+// Supported forms:
+//
+//	# envguard:ignore
+//	// envguard:ignore:RULE-ID,OTHER-RULE
+//	/* envguard:ignore */
+//	<!-- envguard:ignore -->
+//	-- envguard:ignore
+func parseIgnoreDirective(line string) (bool, map[string]bool) {
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	escaped := false
+
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle && !inBacktick {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble && !inBacktick {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle && !inBacktick {
+			inDouble = !inDouble
+			continue
+		}
+		if ch == '`' && !inSingle && !inDouble {
+			inBacktick = !inBacktick
+			continue
+		}
+		if inSingle || inDouble || inBacktick {
+			continue
+		}
+
+		// Line comment: # (must be at start or preceded by whitespace)
+		if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return matchIgnoreCommentBody(line[i+1:])
+		}
+
+		// Line comment: // (must not be part of scheme://)
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			if i == 0 || line[i-1] != ':' {
+				return matchIgnoreCommentBody(line[i+2:])
+			}
+		}
+
+		// Block comment: /* ... */
+		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			end := strings.Index(line[i+2:], "*/")
+			if end != -1 {
+				body := line[i+2 : i+2+end]
+				if all, rules := matchIgnoreCommentBody(body); all || len(rules) > 0 {
+					return all, rules
+				}
+				i = i + 2 + end + 1
+				continue
+			}
+			return matchIgnoreCommentBody(line[i+2:])
+		}
+
+		// HTML/XML comment: <!-- ... -->
+		if ch == '<' && strings.HasPrefix(line[i:], "<!--") {
+			end := strings.Index(line[i+4:], "-->")
+			if end != -1 {
+				body := line[i+4 : i+4+end]
+				if all, rules := matchIgnoreCommentBody(body); all || len(rules) > 0 {
+					return all, rules
+				}
+				i = i + 4 + end + 2
+				continue
+			}
+			return matchIgnoreCommentBody(line[i+4:])
+		}
+
+		// SQL comment: -- (preceded by start/whitespace, followed by whitespace)
+		if ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return matchIgnoreCommentBody(line[i+2:])
+			}
+		}
+	}
+
+	return false, nil
+}
+
+func matchIgnoreCommentBody(body string) (bool, map[string]bool) {
+	trimmed := strings.TrimSpace(body)
+	m := ignoreDirectivePattern.FindStringSubmatch(trimmed)
+	if len(m) == 0 {
+		return false, nil
+	}
+	if m[1] == "" {
+		return true, nil
+	}
+	rules := make(map[string]bool)
+	for _, part := range strings.Split(m[1], ",") {
+		id := strings.ToUpper(strings.TrimSpace(part))
+		if id != "" {
+			rules[id] = true
+		}
+	}
+	if len(rules) == 0 {
+		return false, nil
+	}
+	return false, rules
 }
 
 // prepareTextContent decodes UTF-16 text (with or without BOM) to UTF-8 and

@@ -228,30 +228,6 @@ func TestScanDirPropagatesReadError(t *testing.T) {
 	}
 }
 
-func TestScanStagedRunsHygieneAndSkipsSubmodule(t *testing.T) {
-	repo := initScannerRepo(t)
-
-	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("DEBUG=true\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runGitScanner(t, repo, "add", "main.go")
-	runGitScanner(t, repo, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,submod")
-
-	findings, err := ScanStaged(repo)
-	if err != nil {
-		t.Fatalf("ScanStaged returned unexpected error: %v", err)
-	}
-	if !hasRule(findings, "HYGIENE-ENV-NOT-IGNORED") {
-		t.Errorf("expected HYGIENE-ENV-NOT-IGNORED from ScanStaged, got %+v", findings)
-	}
-	if !hasRule(findings, "HYGIENE-DEBUG-ENABLED") {
-		t.Errorf("expected HYGIENE-DEBUG-ENABLED from ScanStaged, got %+v", findings)
-	}
-}
-
 func TestScanStagedDetectsTypechangeSecret(t *testing.T) {
 	repo := initScannerRepo(t)
 
