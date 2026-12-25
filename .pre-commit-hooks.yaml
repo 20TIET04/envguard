@@ -1,5 +1,5 @@
 - id: envguard
-  name: envguard pre-push readiness check
+  name: envguard pre-commit scan
   description: Scan staged files for leaked secrets and config hygiene issues using envguard
   entry: envguard scan --staged
   language: golang

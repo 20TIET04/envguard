@@ -10,10 +10,14 @@ import (
 )
 
 var (
-	stagedOnly  bool
-	jsonOutput  bool
-	sarifOutput bool
-	failOn      string
+	stagedOnly    bool
+	scanHistory   bool
+	maxCommits    int
+	jsonOutput    bool
+	sarifOutput   bool
+	failOn        string
+	baselinePath  string
+	writeBaseline string
 )
 
 func renderFindings(findings []scanner.Finding) error {
@@ -35,11 +39,20 @@ func renderFindings(findings []scanner.Finding) error {
 
 var scanCmd = &cobra.Command{
 	Use:   "scan [directory]",
-	Short: "Scan a directory or staged files for secrets and config issues",
+	Short: "Scan a directory, staged files, or Git history for secrets and config issues",
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if jsonOutput && sarifOutput {
 			return fmt.Errorf("cannot use --json and --sarif together")
+		}
+		if stagedOnly && scanHistory {
+			return fmt.Errorf("cannot use --staged and --history together")
+		}
+		if baselinePath != "" && writeBaseline != "" {
+			return fmt.Errorf("cannot use --baseline and --write-baseline together")
+		}
+		if maxCommits < 0 {
+			return fmt.Errorf("--max-commits must be 0 or greater")
 		}
 		minSeverity, err := scanner.ParseSeverity(failOn)
 		if err != nil {
@@ -53,9 +66,12 @@ var scanCmd = &cobra.Command{
 		}
 
 		var findings []scanner.Finding
-		if stagedOnly {
+		switch {
+		case scanHistory:
+			findings, err = scanner.ScanHistory(target, maxCommits)
+		case stagedOnly:
 			findings, err = scanner.ScanStaged(target)
-		} else {
+		default:
 			findings, err = scanner.ScanDir(target)
 		}
 		if err != nil {
@@ -63,6 +79,22 @@ var scanCmd = &cobra.Command{
 				_ = renderFindings(findings)
 			}
 			return fmt.Errorf("scan failed: %w", err)
+		}
+
+		if writeBaseline != "" {
+			if err := scanner.WriteBaseline(writeBaseline, findings); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "✓ Wrote baseline with %d finding(s) to %s\n", len(findings), writeBaseline)
+			return nil
+		}
+
+		if baselinePath != "" {
+			baseline, bErr := scanner.LoadBaseline(baselinePath)
+			if bErr != nil {
+				return bErr
+			}
+			findings = scanner.FilterWithBaseline(findings, baseline)
 		}
 
 		if err := renderFindings(findings); err != nil {
@@ -81,8 +113,12 @@ var scanCmd = &cobra.Command{
 
 func init() {
 	scanCmd.Flags().BoolVar(&stagedOnly, "staged", false, "Scan only git staged files (useful for pre-commit hooks)")
+	scanCmd.Flags().BoolVar(&scanHistory, "history", false, "Scan Git commit history for leaked secrets and .env files")
+	scanCmd.Flags().IntVar(&maxCommits, "max-commits", 0, "Maximum number of commits to inspect with --history (0 = all)")
 	scanCmd.Flags().BoolVar(&jsonOutput, "json", false, "Output findings in JSON format for CI/CD pipelines")
 	scanCmd.Flags().BoolVar(&sarifOutput, "sarif", false, "Output findings in SARIF 2.1.0 format for GitHub Code Scanning")
 	scanCmd.Flags().StringVar(&failOn, "fail-on", "medium", "Minimum severity to fail with exit code 1 (medium, high, critical)")
+	scanCmd.Flags().StringVar(&baselinePath, "baseline", "", "Path to a baseline JSON file to suppress known findings")
+	scanCmd.Flags().StringVar(&writeBaseline, "write-baseline", "", "Write current findings as a baseline JSON file and exit 0")
 	rootCmd.AddCommand(scanCmd)
 }

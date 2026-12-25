@@ -67,18 +67,22 @@ func TestInitForceEnsuresChmodAndCreatesBackup(t *testing.T) {
 	}
 }
 
-func TestInitHookDetectionIgnoresComments(t *testing.T) {
+func TestInitHookDetectionMatchesManagedScriptOnly(t *testing.T) {
+	managedLinux := "#!/bin/sh\n" + managedHookBody + "\n"
+	managedTermux := "#!/data/data/com.termux/files/usr/bin/sh\n" + managedHookBody + "\n"
+
 	cases := []struct {
 		name    string
 		content string
 		want    bool
 	}{
+		{"managed linux hook", managedLinux, true},
+		{"managed termux hook", managedTermux, true},
+		{"managed hook with CRLF", strings.ReplaceAll(managedLinux, "\n", "\r\n"), true},
 		{"commented line", "#!/bin/sh\n# envguard scan --staged\n", false},
-		{"inline comment", "#!/bin/sh\necho hi # envguard scan --staged\n", false},
-		{"echo string", "#!/bin/sh\necho \"envguard scan --staged\"\n", false},
-		{"real invocation", "#!/bin/sh\nenvguard scan --staged || exit 1\n", true},
-		{"full path invocation", "#!/bin/sh\n/usr/local/bin/envguard scan --staged\n", true},
-		{"env prefixed", "#!/bin/sh\nFOO=1 envguard scan --staged\n", true},
+		{"or true bypass", "#!/bin/sh\nenvguard scan --staged || true\n", false},
+		{"custom wrapper hook", "#!/bin/sh\nenvguard scan --staged || exit 1\n", false},
+		{"missing shebang", managedHookBody + "\n", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -93,13 +97,28 @@ func TestInitHookDetectionIgnoresComments(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\n# envguard scan --staged\n"), 0755); err != nil {
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nenvguard scan --staged || true\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
 	var out, errOut bytes.Buffer
-	if err := installPreCommitHook(repo, false, &out, &errOut); err == nil {
-		t.Fatal("expected error when hook only has commented envguard line and --force is false")
+	err := installPreCommitHook(repo, false, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "custom pre-commit hook") {
+		t.Fatalf("expected custom hook warning error, got %v", err)
+	}
+
+	// Re-running init on a managed hook succeeds cleanly as already installed.
+	out.Reset()
+	errOut.Reset()
+	if err := installPreCommitHook(repo, true, &out, &errOut); err != nil {
+		t.Fatalf("force install failed: %v", err)
+	}
+	out.Reset()
+	if err := installPreCommitHook(repo, false, &out, &errOut); err != nil {
+		t.Fatalf("second init on managed hook failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "already installed") {
+		t.Fatalf("expected already installed message, got %q", out.String())
 	}
 }
 
@@ -122,7 +141,6 @@ func TestInitWarnsWhenCoreHooksPathIsGlobal(t *testing.T) {
 		t.Fatalf("expected warning about global core.hooksPath, got %q", errOut.String())
 	}
 
-	// Overriding locally should suppress the global warning.
 	localHooks := filepath.Join(repo, ".git", "hooks")
 	runGitCmdTest(t, repo, "config", "--local", "core.hooksPath", localHooks)
 

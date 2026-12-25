@@ -79,7 +79,7 @@ func ScanDir(root string) ([]Finding, error) {
 	var findings []Finding
 	var scanErrs []error
 
-	hygieneFindings, hErr := CheckConfigHygiene(root)
+	hygieneFindings, hErr := checkConfigHygiene(root, matcher)
 	findings = append(findings, hygieneFindings...)
 	if hErr != nil {
 		scanErrs = append(scanErrs, hErr)

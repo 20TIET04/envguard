@@ -53,6 +53,13 @@ func PrintFindings(findings []scanner.Finding) {
 		if f.Line > 0 {
 			location = fmt.Sprintf("%s:%d", f.File, f.Line)
 		}
+		if f.Commit != "" {
+			short := f.Commit
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			location = fmt.Sprintf("%s @ %s", location, short)
+		}
 
 		fmt.Printf("%d. [%s%s%s] %s%s%s (%s)\n", i+1, sevColor, f.Severity, colorReset, colorBold, f.RuleID, colorReset, location)
 		fmt.Printf("   Detail : %s\n", f.Description)

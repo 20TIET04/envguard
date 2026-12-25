@@ -1,0 +1,91 @@
+name: "envguard Security Scan"
+description: "Scan repositories or Git history for leaked secrets and configuration hygiene issues"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  path:
+    description: "Directory to scan"
+    required: false
+    default: "."
+  mode:
+    description: "Scan mode: dir, history, or staged"
+    required: false
+    default: "dir"
+  fail-on:
+    description: "Minimum severity to fail (medium, high, critical)"
+    required: false
+    default: "medium"
+  baseline:
+    description: "Optional path to a baseline JSON file"
+    required: false
+    default: ""
+  max-commits:
+    description: "Maximum commits to scan when mode is history (0 = all)"
+    required: false
+    default: "0"
+  sarif-file:
+    description: "Optional file path to write SARIF 2.1.0 output"
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF report (if sarif-file input was set)"
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      with:
+        go-version: stable
+
+    - name: Build envguard
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        cd "$ACTION_PATH"
+        go build -o "$RUNNER_TEMP/envguard" .
+
+    - name: Run envguard scan
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_MAX_COMMITS: ${{ inputs.max-commits }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        ARGS=("scan" "--fail-on" "$INPUT_FAIL_ON")
+        case "$INPUT_MODE" in
+          dir) ;;
+          history)
+            ARGS+=("--history")
+            if [ -n "$INPUT_MAX_COMMITS" ] && [ "$INPUT_MAX_COMMITS" != "0" ]; then
+              ARGS+=("--max-commits" "$INPUT_MAX_COMMITS")
+            fi
+            ;;
+          staged)
+            ARGS+=("--staged")
+            ;;
+          *)
+            echo "::error::Invalid envguard mode: $INPUT_MODE (must be dir, history, or staged)"
+            exit 2
+            ;;
+        esac
+
+        if [ -n "$INPUT_BASELINE" ]; then
+          ARGS+=("--baseline" "$INPUT_BASELINE")
+        fi
+
+        if [ -n "$INPUT_SARIF_FILE" ]; then
+          ARGS+=("--sarif")
+          "$RUNNER_TEMP/envguard" "${ARGS[@]}" "$INPUT_PATH" > "$INPUT_SARIF_FILE"
+        else
+          "$RUNNER_TEMP/envguard" "${ARGS[@]}" "$INPUT_PATH"
+        fi

@@ -58,6 +58,7 @@ type Finding struct {
 	Match       string   `json:"match"`
 	Severity    Severity `json:"severity"`
 	FixHint     string   `json:"fix_hint,omitempty"`
+	Commit      string   `json:"commit,omitempty"`
 }
 
 func DefaultRules() []Rule {

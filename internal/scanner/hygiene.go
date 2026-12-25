@@ -23,6 +23,10 @@ var (
 )
 
 func CheckConfigHygiene(root string) ([]Finding, error) {
+	return checkConfigHygiene(root, LoadIgnoreMatcher(root))
+}
+
+func checkConfigHygiene(root string, matcher *IgnoreMatcher) ([]Finding, error) {
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
@@ -48,6 +52,9 @@ func CheckConfigHygiene(root string) ([]Finding, error) {
 			rel = p
 		}
 		if IsSensitiveEnvFile(rel) {
+			if matcher != nil && matcher.Match(rel) {
+				return nil
+			}
 			envRelPaths = append(envRelPaths, filepath.ToSlash(rel))
 		}
 		return nil

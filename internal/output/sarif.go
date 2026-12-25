@@ -102,6 +102,13 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 		if f.Match != "" {
 			msg = msg + " (match: " + f.Match + ")"
 		}
+		if f.Commit != "" {
+			short := f.Commit
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			msg = msg + " [commit: " + short + "]"
+		}
 
 		loc := sarifPhysicalLocation{
 			ArtifactLocation: sarifArtifactLocation{
