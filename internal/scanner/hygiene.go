@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -23,19 +25,59 @@ var (
 func CheckConfigHygiene(root string) ([]Finding, error) {
 	var findings []Finding
 	var errs []error
+	var envRelPaths []string
 
-	envPath := filepath.Join(root, ".env")
-	if _, err := os.Stat(envPath); err == nil {
-		var ignored bool
-		if gitutil.IsGitRepo(root) {
-			ignMap, ignErr := gitutil.IgnoredFiles(root, []string{".env"})
-			if ignErr != nil {
-				errs = append(errs, ignErr)
-			} else {
-				ignored = ignMap[".env"]
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root {
+				if ignoredDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
+					return filepath.SkipDir
+				}
 			}
+			return nil
+		}
+
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			rel = p
+		}
+		if IsSensitiveEnvFile(rel) {
+			envRelPaths = append(envRelPaths, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if walkErr != nil {
+		errs = append(errs, walkErr)
+	}
+
+	if len(envRelPaths) == 0 {
+		return findings, errors.Join(errs...)
+	}
+	sort.Strings(envRelPaths)
+
+	isRepo := gitutil.IsGitRepo(root)
+	ignoredMap := map[string]bool{}
+	if isRepo {
+		var ignErr error
+		ignoredMap, ignErr = gitutil.IgnoredFiles(root, envRelPaths)
+		if ignErr != nil {
+			errs = append(errs, ignErr)
+		}
+	}
+
+	for _, rel := range envRelPaths {
+		fullEnvPath := filepath.Join(root, filepath.FromSlash(rel))
+		var ignored bool
+		if isRepo {
+			ignored = ignoredMap[rel]
 		} else {
-			ignored = isEnvIgnoredInFile(filepath.Join(root, ".gitignore"))
+			ignored = isEnvIgnoredInHierarchy(root, rel)
 		}
 
 		if !ignored {
@@ -43,21 +85,23 @@ func CheckConfigHygiene(root string) ([]Finding, error) {
 				File:        ".gitignore",
 				Line:        0,
 				RuleID:      "HYGIENE-ENV-NOT-IGNORED",
-				Description: ".env file exists in project but is not listed in .gitignore",
-				Match:       ".env",
+				Description: fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel),
+				Match:       rel,
 				Severity:    SeverityHigh,
-				FixHint:     "Add '.env' to your .gitignore file before committing.",
+				FixHint:     fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel),
 			})
-			unsafeFindings, uErr := checkUnsafeEnvFlags(envPath)
+			unsafeFindings, uErr := checkUnsafeEnvFlags(fullEnvPath, rel)
 			findings = append(findings, unsafeFindings...)
 			if uErr != nil {
 				errs = append(errs, uErr)
 			}
 		}
 
-		findings = append(findings, checkEnvExampleDrift(root, envPath)...)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("failed to stat .env: %w", err))
+		if strings.ToLower(path.Base(rel)) == ".env" {
+			relDir := path.Dir(rel)
+			dirFull := filepath.Dir(fullEnvPath)
+			findings = append(findings, checkEnvExampleDrift(dirFull, relDir, fullEnvPath)...)
+		}
 	}
 
 	return findings, errors.Join(errs...)
@@ -171,11 +215,11 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 	return findings, nil
 }
 
-func checkEnvExampleDrift(root, envPath string) []Finding {
+func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
 	exampleNames := []string{".env.example", ".env.sample", ".env.template"}
 	exampleFile := ""
 	for _, name := range exampleNames {
-		candidate := filepath.Join(root, name)
+		candidate := filepath.Join(dirFull, name)
 		if _, err := os.Stat(candidate); err == nil {
 			exampleFile = name
 			break
@@ -186,7 +230,7 @@ func checkEnvExampleDrift(root, envPath string) []Finding {
 	}
 
 	envKeys := parseEnvKeys(envPath)
-	exampleKeys := parseEnvKeys(filepath.Join(root, exampleFile))
+	exampleKeys := parseEnvKeys(filepath.Join(dirFull, exampleFile))
 
 	var missing []string
 	for k := range envKeys {
@@ -199,15 +243,22 @@ func checkEnvExampleDrift(root, envPath string) []Finding {
 	}
 	sort.Strings(missing)
 
+	displayExample := exampleFile
+	displayEnv := ".env"
+	if relDir != "." && relDir != "" {
+		displayExample = path.Join(relDir, exampleFile)
+		displayEnv = path.Join(relDir, ".env")
+	}
+
 	return []Finding{
 		{
-			File:        exampleFile,
+			File:        displayExample,
 			Line:        0,
 			RuleID:      "HYGIENE-ENV-DRIFT",
-			Description: fmt.Sprintf("Keys present in .env are missing from %s", exampleFile),
+			Description: fmt.Sprintf("Keys present in %s are missing from %s", displayEnv, displayExample),
 			Match:       strings.Join(missing, ", "),
 			Severity:    SeverityMedium,
-			FixHint:     fmt.Sprintf("Document these variable names (without real values) in %s.", exampleFile),
+			FixHint:     fmt.Sprintf("Document these variable names (without real values) in %s.", displayExample),
 		},
 	}
 }
@@ -239,27 +290,72 @@ func parseEnvKeys(path string) map[string]bool {
 	return keys
 }
 
-func isEnvIgnoredInFile(gitignorePath string) bool {
+func isEnvIgnoredInHierarchy(root, relPath string) bool {
+	curDir := path.Dir(relPath)
+	for {
+		gitignorePath := filepath.Join(root, ".gitignore")
+		subRel := relPath
+		if curDir != "." && curDir != "" {
+			gitignorePath = filepath.Join(root, filepath.FromSlash(curDir), ".gitignore")
+			subRel = strings.TrimPrefix(relPath, curDir+"/")
+		}
+		if isRelPathIgnoredInFile(gitignorePath, subRel) {
+			return true
+		}
+		if curDir == "." || curDir == "" {
+			break
+		}
+		curDir = path.Dir(curDir)
+	}
+	return false
+}
+
+func isRelPathIgnoredInFile(gitignorePath, subRel string) bool {
 	data, err := os.ReadFile(gitignorePath)
 	if err != nil {
 		return false
 	}
+	base := path.Base(subRel)
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == ".env" || trimmed == "/.env" || trimmed == ".env*" || trimmed == "*.env" {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
+			continue
+		}
+		trimmed = strings.TrimPrefix(trimmed, "./")
+		anchored := strings.HasPrefix(trimmed, "/")
+		pattern := strings.TrimPrefix(trimmed, "/")
+		if strings.HasPrefix(pattern, "**/") {
+			pattern = strings.TrimPrefix(pattern, "**/")
+			anchored = false
+		}
+
+		if anchored || strings.Contains(pattern, "/") {
+			if subRel == pattern {
+				return true
+			}
+			if ok, _ := path.Match(pattern, subRel); ok {
+				return true
+			}
+			continue
+		}
+
+		if base == pattern {
+			return true
+		}
+		if ok, _ := path.Match(pattern, base); ok {
 			return true
 		}
 	}
 	return false
 }
 
-func checkUnsafeEnvFlags(envPath string) ([]Finding, error) {
+func checkUnsafeEnvFlags(envPath, displayPath string) ([]Finding, error) {
 	f, err := os.Open(envPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read .env: %w", err)
+		return nil, fmt.Errorf("failed to read %s: %w", displayPath, err)
 	}
 	defer f.Close()
-	return checkUnsafeEnvFlagsReader(f, ".env")
+	return checkUnsafeEnvFlagsReader(f, displayPath)
 }
 
 func checkUnsafeEnvFlagsReader(r io.Reader, displayPath string) ([]Finding, error) {

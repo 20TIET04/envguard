@@ -202,7 +202,10 @@ func ScanStaged(dir string) ([]Finding, error) {
 	}
 
 	rules := DefaultRules()
-	matcher := LoadIgnoreMatcher(repoRoot)
+	matcher, mErr := LoadStagedIgnoreMatcher(repoRoot)
+	if mErr != nil {
+		return nil, fmt.Errorf("failed to load staged .envguardignore: %w", mErr)
+	}
 	var findings []Finding
 	var scanErrs []error
 

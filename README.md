@@ -4,7 +4,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A fast, lightweight Go CLI tool that scans repositories for leaked secrets and configuration hygiene issues before you push to GitHub.
+**"Is your repo safe to push?"** — A fast, single-binary Go CLI for pre-push readiness checks. `envguard` catches leaked secrets **and** common configuration hygiene mistakes (`.env` files, `.gitignore` gaps, `.env.example` drift, and risky `docker-compose.yml` settings) with clear, actionable fix hints.
 
 ## Sample Output
 
@@ -13,9 +13,9 @@ $ envguard scan .
 ✗ Found 3 issue(s):
 
 1. [HIGH] HYGIENE-ENV-NOT-IGNORED (.gitignore)
-   Detail : .env file exists in project but is not listed in .gitignore
-   Match  : .env
-   Fix    : Add '.env' to your .gitignore file before committing.
+   Detail : backend/.env file exists in project but is not listed in .gitignore
+   Match  : backend/.env
+   Fix    : Add 'backend/.env' to your .gitignore file before committing.
 
 2. [HIGH] HYGIENE-DOCKER-PRIVILEGED (docker-compose.yml:4)
    Detail : Docker container is configured with privileged: true
@@ -30,15 +30,15 @@ $ envguard scan .
 
 ## Features
 
-- **Secret Scanning (23 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP/Redis URLs (including password-only URLs) — plus multi-secret line scanning, UTF-16 decoding, and dual-threshold Shannon Entropy (for both hex and mixed secrets) with placeholder filtering.
-- **Config Hygiene & Scan Integrity:**
-  - Ensures `.env` files are listed in `.gitignore`.
-  - Flags unsafe `DEBUG=true` settings in unignored or staged `.env` files.
-  - Detects key drift between `.env` and `.env.example`.
+- **Secret Scanning (23 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP/Redis URLs — plus CamelCase/JSON/env variable detection, multi-secret line scanning, UTF-16 decoding, and dual-threshold Shannon Entropy (hex & mixed secrets) with placeholder filtering.
+- **Config Hygiene Across the Whole Repo:**
+  - Checks `.env` files at the root **and** in subdirectories (e.g. `backend/.env`) against `.gitignore`.
+  - Flags `DEBUG=true` in unignored or staged `.env` files.
+  - Detects key drift between `.env` and `.env.example` per directory.
   - Audits `docker-compose.yml` for `privileged: true`, `network_mode: host`, mounted `docker.sock`, and weak/default passwords.
-  - Flags oversized text files (>5MB) with `SCAN-FILE-TOO-LARGE` instead of silently bypassing them, while safely skipping binary files and Git submodules.
-- **Automatic Git Protection:** `envguard init` installs a `pre-commit` hook (with automatic `.bak` backup on `--force` and warnings for global `core.hooksPath`). `envguard scan --staged` inspects only the Git index, decoupled from unstaged working-directory files.
-- **Safe Output & CI/CD Ready:** Strictly redacts matched secrets and weak passwords across all outputs, supports `--json` and **SARIF 2.1.0 (`--sarif`)** for GitHub Code Scanning, configurable `--fail-on` severity thresholds, comment-only inline ignores, and `.envguardignore`.
+  - Flags oversized text files (>5MB) with `SCAN-FILE-TOO-LARGE` instead of silently bypassing them.
+- **Automatic Git Protection:** `envguard init` installs an enforcing `pre-commit` hook (with `.bak` backups on `--force`, rejection of non-enforcing hooks like `|| true`, and warnings for global `core.hooksPath`). `envguard scan --staged` reads both files and `.envguardignore` strictly from the Git index.
+- **CI/CD & `pre-commit` Ready:** Strictly redacts secrets across all outputs, supports `--json`, **SARIF 2.1.0 (`--sarif`)**, configurable `--fail-on` thresholds, and the `pre-commit` framework.
 
 ## Installation
 
@@ -48,12 +48,16 @@ $ envguard scan .
 go install github.com/20TIET04/envguard@latest
 ```
 
-Or build locally:
+### Using the `pre-commit` Framework
 
-```bash
-git clone https://github.com/20TIET04/envguard.git
-cd envguard
-go build -o envguard .
+Add this to your `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/20TIET04/envguard
+    rev: v1.4.0
+    hooks:
+      - id: envguard
 ```
 
 ## Usage
@@ -62,7 +66,7 @@ go build -o envguard .
 # Scan the current repository
 envguard scan .
 
-# Scan only Git staged files (Git index only)
+# Scan only Git staged files (reads files & .envguardignore from Git index only)
 envguard scan --staged
 
 # Output results as JSON (for CI/CD pipelines)
@@ -83,20 +87,35 @@ envguard version
 
 ## Ignoring False Positives
 
-- **Single line (comment-only):** Append `envguard:ignore` inside an actual comment (`#`, `//`, `/* */`, `--`, or `<!-- -->`). Directives inside string literals are ignored to prevent accidental or intentional bypasses.
+- **Single line (comment-only):** Append `envguard:ignore` inside an actual comment (`#`, `//`, `/* */`, `--`, or `<!-- -->`). Directives inside string literals are ignored.
 - **Rule-scoped ignore:** Suppress only a specific rule on a line without disabling other checks:
 
 ```text
 TOKEN="not_a_real_secret_value_12345" # envguard:ignore:HIGH-ENTROPY-SECRET
 ```
 
-- **Files or directories:** Add glob patterns to a `.envguardignore` file at the repository root. Broad wildcard or directory patterns will **not** hide sensitive `.env` files unless the filename is listed explicitly:
+- **Files or directories:** Add glob patterns to `.envguardignore` at the repository root. Broad wildcard or directory patterns will **not** hide sensitive `.env` files unless listed explicitly:
 
 ```text
 fixtures/
 *.mock.json
 *_test.go
 ```
+
+## Known Limitations
+
+`envguard` is designed as a fast local pre-push guardrail and CI check — not a single line of defense. Always pair it with server-side protections such as GitHub Secret Scanning / Push Protection.
+
+- **Git commit history:** Currently scans the working directory or staged index only; historical commits are not scanned yet (planned for `v1.5.0`).
+- **Binary files:** Files containing null bytes (`0x00`) in their first 512 bytes (excluding UTF-16 text) are skipped as binary.
+- **Oversized text files:** Text files larger than 5MB are not scanned line-by-line; instead, they emit a `SCAN-FILE-TOO-LARGE` finding so they cannot bypass review silently.
+- **Submodules & nested repos:** Git submodules and nested Git repositories are skipped during directory scans and should be scanned independently.
+- **Hook bypasses:** Local Git hooks can always be bypassed with `git commit --no-verify`, so running `envguard scan .` in CI is strongly recommended.
+
+## Security & Changelog
+
+- Report vulnerabilities privately following [SECURITY.md](SECURITY.md).
+- See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 

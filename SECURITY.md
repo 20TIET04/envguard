@@ -1,0 +1,23 @@
+# Security Policy
+
+## Supported Versions
+
+Only the latest minor release of `envguard` receives active security fixes.
+
+| Version | Supported |
+| ------- | --------- |
+| 1.4.x   | Yes       |
+| < 1.4.0 | No        |
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in `envguard` (such as a secret-redaction leak, scan bypass, or command-injection bug):
+
+1. **Do not** open a public GitHub issue with exploit details or real credentials.
+2. Use GitHub's **Private Vulnerability Reporting** ("Report a vulnerability" under the **Security** tab of this repository) to send a private report.
+3. Include:
+   - Affected version (`envguard version`)
+   - Steps to reproduce or a minimal proof-of-concept using dummy/fake tokens
+   - Expected vs. actual behavior
+
+We aim to acknowledge reports within 72 hours and ship a fix as promptly as possible.

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,17 +102,128 @@ func backupExistingHook(hookPath string, data []byte, perm os.FileMode) (string,
 	return backupPath, nil
 }
 
+type shellSegment struct {
+	cmd    string
+	nextOp string
+}
+
 func isEnvguardHookInstalled(content string) bool {
-	for _, rawLine := range strings.Split(content, "\n") {
+	lines := strings.Split(content, "\n")
+	hasSetE := false
+	foundEnforcing := false
+	foundLineHasExplicitExit := false
+	foundLineIdx := -1
+
+	for idx, rawLine := range lines {
 		line := strings.TrimSpace(stripShellComment(rawLine))
 		if line == "" {
 			continue
 		}
-		for _, seg := range splitShellSegments(line) {
-			if segmentRunsEnvguardStaged(seg) {
-				return true
+		segs := parseShellSegments(line)
+		for i, seg := range segs {
+			if segmentEnablesErrexit(seg.cmd) {
+				hasSetE = true
+			}
+			if !segmentRunsEnvguardStaged(seg.cmd) {
+				continue
+			}
+
+			switch seg.nextOp {
+			case "|", "&":
+				// Pipe or backgrounding swallows the exit status in /bin/sh.
+				continue
+			case "||":
+				if i+1 < len(segs) && segmentExitsNonZero(segs[i+1].cmd) {
+					foundEnforcing = true
+					foundLineHasExplicitExit = true
+					foundLineIdx = idx
+				}
+				continue
+			case ";":
+				if i+1 < len(segs) && !hasSetE && segmentMasksStatus(segs[i+1].cmd) {
+					continue
+				}
+				foundEnforcing = true
+				foundLineIdx = idx
+			default:
+				foundEnforcing = true
+				foundLineIdx = idx
 			}
 		}
+	}
+
+	if !foundEnforcing {
+		return false
+	}
+
+	// If envguard was invoked without `|| exit 1` and without `set -e`, a subsequent
+	// unconditional `exit 0`, `true`, or `:` masks its non-zero exit code.
+	if !hasSetE && !foundLineHasExplicitExit && foundLineIdx >= 0 {
+		for idx := foundLineIdx + 1; idx < len(lines); idx++ {
+			line := strings.TrimSpace(stripShellComment(lines[idx]))
+			if line == "" {
+				continue
+			}
+			segs := parseShellSegments(line)
+			if len(segs) > 0 && segmentMasksStatus(segs[len(segs)-1].cmd) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func segmentEnablesErrexit(seg string) bool {
+	fields := strings.Fields(seg)
+	if len(fields) < 2 || fields[0] != "set" {
+		return false
+	}
+	for i := 1; i < len(fields); i++ {
+		f := fields[i]
+		if f == "-o" && i+1 < len(fields) && fields[i+1] == "errexit" {
+			return true
+		}
+		if strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.ContainsRune(f[1:], 'e') {
+			return true
+		}
+	}
+	return false
+}
+
+func segmentExitsNonZero(seg string) bool {
+	fields := strings.Fields(strings.Trim(seg, "(){} "))
+	if len(fields) == 0 {
+		return false
+	}
+	if fields[0] == "false" {
+		return true
+	}
+	if fields[0] == "exit" || fields[0] == "return" {
+		if len(fields) == 1 {
+			return true
+		}
+		code := strings.Trim(fields[1], "\"'")
+		if code == "$?" {
+			return true
+		}
+		n, err := strconv.Atoi(code)
+		return err == nil && n != 0
+	}
+	return false
+}
+
+func segmentMasksStatus(seg string) bool {
+	fields := strings.Fields(strings.Trim(seg, "(){} "))
+	if len(fields) == 0 {
+		return false
+	}
+	if fields[0] == "true" || fields[0] == ":" {
+		return true
+	}
+	if (fields[0] == "exit" || fields[0] == "return") && len(fields) >= 2 {
+		code := strings.Trim(fields[1], "\"'")
+		return code == "0"
 	}
 	return false
 }
@@ -152,16 +264,16 @@ func stripShellComment(line string) string {
 	return line
 }
 
-func splitShellSegments(line string) []string {
-	var segments []string
+func parseShellSegments(line string) []shellSegment {
+	var segments []shellSegment
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
 	escaped := false
 
-	flush := func() {
+	flush := func(op string) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			segments = append(segments, s)
+			segments = append(segments, shellSegment{cmd: s, nextOp: op})
 		}
 		cur.Reset()
 	}
@@ -190,20 +302,22 @@ func splitShellSegments(line string) []string {
 		}
 		if !inSingle && !inDouble {
 			if ch == ';' {
-				flush()
+				flush(";")
 				continue
 			}
 			if ch == '&' || ch == '|' {
-				flush()
+				op := string(ch)
 				if i+1 < len(line) && line[i+1] == ch {
+					op = op + op
 					i++
 				}
+				flush(op)
 				continue
 			}
 		}
 		cur.WriteByte(ch)
 	}
-	flush()
+	flush("")
 	return segments
 }
 
@@ -211,7 +325,7 @@ func segmentRunsEnvguardStaged(seg string) bool {
 	fields := strings.Fields(seg)
 	for len(fields) > 0 {
 		f := fields[0]
-		if f == "exec" || f == "!" || isEnvAssignment(f) {
+		if f == "exec" || isEnvAssignment(f) {
 			fields = fields[1:]
 			continue
 		}

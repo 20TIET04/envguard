@@ -2,10 +2,14 @@ package scanner
 
 import (
 	"bufio"
+	"bytes"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/20TIET04/envguard/internal/gitutil"
 )
 
 type IgnoreMatcher struct {
@@ -13,15 +17,29 @@ type IgnoreMatcher struct {
 }
 
 func LoadIgnoreMatcher(root string) *IgnoreMatcher {
-	m := &IgnoreMatcher{}
 	ignorePath := filepath.Join(root, ".envguardignore")
 	f, err := os.Open(ignorePath)
 	if err != nil {
-		return m
+		return &IgnoreMatcher{}
 	}
 	defer f.Close()
+	return LoadIgnoreMatcherFromReader(f)
+}
 
-	sc := bufio.NewScanner(f)
+func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {
+	data, exists, err := gitutil.IndexFileContent(repoRoot, ".envguardignore")
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &IgnoreMatcher{}, nil
+	}
+	return LoadIgnoreMatcherFromReader(bytes.NewReader(data)), nil
+}
+
+func LoadIgnoreMatcherFromReader(r io.Reader) *IgnoreMatcher {
+	m := &IgnoreMatcher{}
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

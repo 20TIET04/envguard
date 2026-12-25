@@ -118,6 +118,25 @@ func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
+// IndexFileContent reads relPath from the Git index (stage 0) if present.
+// Returns (nil, false, nil) when the file is not tracked or staged in the index.
+func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
+	spec := ":" + filepath.ToSlash(relPath)
+	check := exec.Command("git", "-C", repoRoot, "cat-file", "-e", spec)
+	if err := check.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to check index entry %s: %w", relPath, err)
+	}
+	data, err := StagedFileContent(repoRoot, relPath)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
 func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
 	ignored := make(map[string]bool)
 	if len(relPaths) == 0 {

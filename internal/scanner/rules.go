@@ -91,25 +91,25 @@ func DefaultRules() []Rule {
 		{
 			ID:          "GITLAB-TOKEN",
 			Description: "GitLab Personal Access Token detected",
-			Pattern:     regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
+			Pattern:     regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "ANTHROPIC-API-KEY",
 			Description: "Anthropic (Claude) API Key detected",
-			Pattern:     regexp.MustCompile(`\bsk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}\b`),
+			Pattern:     regexp.MustCompile(`\bsk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "OPENAI-API-KEY",
 			Description: "OpenAI API Key detected",
-			Pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b`),
+			Pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "GOOGLE-API-KEY",
 			Description: "Google / Firebase API Key detected",
-			Pattern:     regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`),
+			Pattern:     regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}`),
 			Severity:    SeverityHigh,
 		},
 		{
@@ -121,13 +121,13 @@ func DefaultRules() []Rule {
 		{
 			ID:          "TELEGRAM-BOT-TOKEN",
 			Description: "Telegram Bot API Token detected",
-			Pattern:     regexp.MustCompile(`\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}\b`),
+			Pattern:     regexp.MustCompile(`\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}`),
 			Severity:    SeverityCritical,
 		},
 		{
 			ID:          "SLACK-TOKEN",
 			Description: "Slack API Token detected",
-			Pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}\b`),
+			Pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -151,7 +151,7 @@ func DefaultRules() []Rule {
 		{
 			ID:          "PYPI-TOKEN",
 			Description: "PyPI API Token detected",
-			Pattern:     regexp.MustCompile(`\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b`),
+			Pattern:     regexp.MustCompile(`\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -163,7 +163,7 @@ func DefaultRules() []Rule {
 		{
 			ID:          "SENDGRID-API-KEY",
 			Description: "SendGrid API Key detected",
-			Pattern:     regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`),
+			Pattern:     regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}`),
 			Severity:    SeverityCritical,
 		},
 		{
@@ -187,7 +187,7 @@ func DefaultRules() []Rule {
 		{
 			ID:          "JWT-TOKEN",
 			Description: "Hardcoded JSON Web Token (JWT) detected",
-			Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+			Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 			Severity:    SeverityHigh,
 		},
 		{
@@ -206,7 +206,7 @@ func DefaultRules() []Rule {
 }
 
 var (
-	suspiciousAssignPattern = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)(?:[_-][A-Za-z0-9_-]*)?|(?:[A-Za-z0-9_-]*[_-])?auth(?:[_-][A-Za-z0-9_-]*)?)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{20,})["']?`)
+	suspiciousAssignPattern = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)[A-Za-z0-9_-]*|(?:[A-Za-z0-9_-]*[_-])?auth(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?|[A-Za-z0-9_-]+(?-i:Auth)(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{20,})["']?`)
 	placeholderMarkers      = []string{
 		"your_api_key", "your-api-key", "your_secret", "your-secret",
 		"your_token", "your-token", "placeholder", "changeme",
