@@ -33,14 +33,33 @@ func LoadIgnoreMatcher(root string) *IgnoreMatcher {
 	return m
 }
 
+func hasGlobMeta(p string) bool {
+	return strings.ContainsAny(p, "*?[")
+}
+
+// Match reports whether relPath is ignored.
+// Sensitive .env files are protected from broad wildcard/directory patterns and
+// are only ignored if matched by an explicit literal filename or path.
 func (m *IgnoreMatcher) Match(relPath string) bool {
 	if m == nil || len(m.patterns) == 0 {
 		return false
 	}
 	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	base := path.Base(rel)
-	segments := strings.Split(rel, "/")
 
+	if IsSensitiveEnvFile(rel) {
+		for _, p := range m.patterns {
+			if strings.HasSuffix(p, "/") || hasGlobMeta(p) {
+				continue
+			}
+			if rel == p || (!strings.Contains(p, "/") && base == p) {
+				return true
+			}
+		}
+		return false
+	}
+
+	segments := strings.Split(rel, "/")
 	for _, p := range m.patterns {
 		if strings.HasSuffix(p, "/") {
 			dir := strings.TrimSuffix(p, "/")

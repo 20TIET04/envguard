@@ -24,6 +24,7 @@ var scanCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		cmd.SilenceUsage = true
 
 		target := "."
 		if len(args) == 1 {
@@ -37,6 +38,13 @@ var scanCmd = &cobra.Command{
 			findings, err = scanner.ScanDir(target)
 		}
 		if err != nil {
+			if len(findings) > 0 {
+				if jsonOutput {
+					_ = output.PrintJSON(findings)
+				} else {
+					output.PrintFindings(findings)
+				}
+			}
 			return fmt.Errorf("scan failed: %w", err)
 		}
 

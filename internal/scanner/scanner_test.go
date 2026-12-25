@@ -56,7 +56,10 @@ func TestDockerComposeHygiene(t *testing.T) {
 		"      DB_PASSWORD: admin",
 	}, "\n")
 
-	findings := CheckDockerComposeReader(strings.NewReader(compose), "docker-compose.yml")
+	findings, err := CheckDockerComposeReader(strings.NewReader(compose), "docker-compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(findings) != 3 {
 		t.Fatalf("expected 3 docker hygiene findings, got %d: %+v", len(findings), findings)
 	}

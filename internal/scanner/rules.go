@@ -126,14 +126,15 @@ func DefaultRules() []Rule {
 var suspiciousAssignPattern = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|auth)\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{20,})["']?`)
 
 func DetectHighEntropySecret(line string) (string, bool) {
-	matches := suspiciousAssignPattern.FindStringSubmatch(line)
-	if len(matches) < 3 {
-		return "", false
-	}
-
-	val := matches[2]
-	if ShannonEntropy(val) >= 4.2 {
-		return val, true
+	allMatches := suspiciousAssignPattern.FindAllStringSubmatch(line, -1)
+	for _, matches := range allMatches {
+		if len(matches) < 3 {
+			continue
+		}
+		val := matches[2]
+		if ShannonEntropy(val) >= 4.2 {
+			return val, true
+		}
 	}
 	return "", false
 }
@@ -143,14 +144,15 @@ func ShannonEntropy(s string) float64 {
 		return 0
 	}
 	freq := make(map[rune]float64)
+	var total float64
 	for _, r := range s {
 		freq[r]++
+		total++
 	}
 
 	var entropy float64
-	length := float64(len(s))
 	for _, count := range freq {
-		p := count / length
+		p := count / total
 		entropy -= p * math.Log2(p)
 	}
 	return entropy

@@ -3,12 +3,15 @@ package scanner
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
@@ -24,17 +27,32 @@ var ignoredDirs = map[string]bool{
 
 const maxFileSizeBytes = 1 << 20
 
+// WarningWriter receives non-fatal scan warnings (such as skipped oversized files).
+var WarningWriter io.Writer = os.Stderr
+
 type fileEntry struct {
 	fullPath string
 	relPath  string
+	size     int64
+}
+
+func warnf(format string, args ...any) {
+	if WarningWriter != nil {
+		fmt.Fprintf(WarningWriter, "warning: "+format+"\n", args...)
+	}
 }
 
 func ScanDir(root string) ([]Finding, error) {
 	rules := DefaultRules()
 	matcher := LoadIgnoreMatcher(root)
 	var findings []Finding
+	var scanErrs []error
 
-	findings = append(findings, CheckConfigHygiene(root)...)
+	hygieneFindings, hErr := CheckConfigHygiene(root)
+	findings = append(findings, hygieneFindings...)
+	if hErr != nil {
+		scanErrs = append(scanErrs, hErr)
+	}
 
 	var entries []fileEntry
 	var relPaths []string
@@ -45,14 +63,17 @@ func ScanDir(root string) ([]Finding, error) {
 		}
 
 		if d.IsDir() {
-			if ignoredDirs[d.Name()] {
+			if path != root && ignoredDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 
 		info, err := d.Info()
-		if err != nil || info.Size() == 0 || info.Size() > maxFileSizeBytes {
+		if err != nil {
+			return fmt.Errorf("failed to stat %s: %w", path, err)
+		}
+		if info.Size() == 0 {
 			return nil
 		}
 
@@ -61,39 +82,64 @@ func ScanDir(root string) ([]Finding, error) {
 			relPath = path
 		}
 
-		entries = append(entries, fileEntry{fullPath: path, relPath: relPath})
+		entries = append(entries, fileEntry{
+			fullPath: path,
+			relPath:  relPath,
+			size:     info.Size(),
+		})
 		relPaths = append(relPaths, relPath)
 		return nil
 	})
 	if err != nil {
-		return findings, err
+		scanErrs = append(scanErrs, err)
 	}
 
 	ignored := map[string]bool{}
 	if gitutil.IsGitRepo(root) {
-		ignored = gitutil.IgnoredFiles(root, relPaths)
+		var ignErr error
+		ignored, ignErr = gitutil.IgnoredFiles(root, relPaths)
+		if ignErr != nil {
+			scanErrs = append(scanErrs, ignErr)
+		}
 	}
 
 	for _, e := range entries {
 		if ignored[filepath.ToSlash(e.relPath)] || matcher.Match(e.relPath) {
 			continue
 		}
-		if isBinaryFile(e.fullPath) {
+
+		if e.size > maxFileSizeBytes {
+			warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			continue
+		}
+
+		content, err := os.ReadFile(e.fullPath)
+		if err != nil {
+			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relPath, err))
+			continue
+		}
+
+		text, isBin := prepareTextContent(content)
+		if isBin {
 			continue
 		}
 
 		if IsDockerComposeFile(e.relPath) {
-			findings = append(findings, CheckDockerComposeFile(e.fullPath, e.relPath)...)
+			dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), e.relPath)
+			findings = append(findings, dcFindings...)
+			if dcErr != nil {
+				scanErrs = append(scanErrs, dcErr)
+			}
 		}
 
-		fileFindings, err := scanFile(e.fullPath, e.relPath, rules)
-		if err != nil {
-			continue
-		}
+		fileFindings, fErr := scanReader(bytes.NewReader(text), e.relPath, rules)
 		findings = append(findings, fileFindings...)
+		if fErr != nil {
+			scanErrs = append(scanErrs, fErr)
+		}
 	}
 
-	return findings, nil
+	return findings, errors.Join(scanErrs...)
 }
 
 func ScanStaged(dir string) ([]Finding, error) {
@@ -110,6 +156,13 @@ func ScanStaged(dir string) ([]Finding, error) {
 	rules := DefaultRules()
 	matcher := LoadIgnoreMatcher(repoRoot)
 	var findings []Finding
+	var scanErrs []error
+
+	hygieneFindings, hErr := CheckConfigHygiene(repoRoot)
+	findings = append(findings, hygieneFindings...)
+	if hErr != nil {
+		scanErrs = append(scanErrs, hErr)
+	}
 
 	for _, relPath := range files {
 		if matcher.Match(relPath) {
@@ -129,35 +182,39 @@ func ScanStaged(dir string) ([]Finding, error) {
 		}
 
 		content, err := gitutil.StagedFileContent(repoRoot, relPath)
-		if err != nil || len(content) == 0 || len(content) > maxFileSizeBytes {
+		if err != nil {
+			scanErrs = append(scanErrs, err)
 			continue
 		}
-		if isBinaryBytes(content) {
+		if len(content) == 0 {
+			continue
+		}
+		if len(content) > maxFileSizeBytes {
+			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, len(content), maxFileSizeBytes)
+			continue
+		}
+
+		text, isBin := prepareTextContent(content)
+		if isBin {
 			continue
 		}
 
 		if IsDockerComposeFile(relPath) {
-			findings = append(findings, CheckDockerComposeReader(bytes.NewReader(content), relPath)...)
+			dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), relPath)
+			findings = append(findings, dcFindings...)
+			if dcErr != nil {
+				scanErrs = append(scanErrs, dcErr)
+			}
 		}
 
-		fileFindings, err := scanReader(bytes.NewReader(content), relPath, rules)
-		if err != nil {
-			continue
-		}
+		fileFindings, fErr := scanReader(bytes.NewReader(text), relPath, rules)
 		findings = append(findings, fileFindings...)
+		if fErr != nil {
+			scanErrs = append(scanErrs, fErr)
+		}
 	}
 
-	return findings, nil
-}
-
-func scanFile(fullPath, displayPath string, rules []Rule) ([]Finding, error) {
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	return scanReader(f, displayPath, rules)
+	return findings, errors.Join(scanErrs...)
 }
 
 func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error) {
@@ -209,22 +266,87 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 		}
 	}
 
-	return findings, sc.Err()
+	if err := sc.Err(); err != nil {
+		return findings, fmt.Errorf("error scanning %s (line %d): %w", displayPath, lineNum+1, err)
+	}
+	return findings, nil
 }
 
-func isBinaryFile(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return true
+// prepareTextContent decodes UTF-16 text (with or without BOM) to UTF-8 and
+// reports whether the remaining raw data should be treated as binary.
+func prepareTextContent(data []byte) ([]byte, bool) {
+	if len(data) >= 2 {
+		if data[0] == 0xFF && data[1] == 0xFE {
+			return decodeUTF16(data[2:], binary.LittleEndian), false
+		}
+		if data[0] == 0xFE && data[1] == 0xFF {
+			return decodeUTF16(data[2:], binary.BigEndian), false
+		}
 	}
-	defer f.Close()
 
-	chunk := make([]byte, 512)
-	n, err := f.Read(chunk)
-	if err != nil && n == 0 {
-		return true
+	if order, ok := detectBOMlessUTF16(data); ok {
+		return decodeUTF16(data, order), false
 	}
-	return isBinaryBytes(chunk[:n])
+
+	if isBinaryBytes(data) {
+		return nil, true
+	}
+	return data, false
+}
+
+func decodeUTF16(b []byte, order binary.ByteOrder) []byte {
+	n := len(b) / 2
+	u16 := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		u16[i] = order.Uint16(b[i*2 : i*2+2])
+	}
+	return []byte(string(utf16.Decode(u16)))
+}
+
+func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
+	if len(data) < 4 {
+		return nil, false
+	}
+	limit := len(data)
+	if limit > 512 {
+		limit = 512
+	}
+	limit -= limit % 2
+	if limit < 4 {
+		return nil, false
+	}
+
+	pairs := limit / 2
+	leMatches, beMatches := 0, 0
+	evenNulls, oddNulls := 0, 0
+
+	for i := 0; i < limit; i += 2 {
+		b0, b1 := data[i], data[i+1]
+		if b0 == 0 {
+			evenNulls++
+		}
+		if b1 == 0 {
+			oddNulls++
+		}
+		if isASCIIPrintableOrWS(b0) && b1 == 0 {
+			leMatches++
+		}
+		if b0 == 0 && isASCIIPrintableOrWS(b1) {
+			beMatches++
+		}
+	}
+
+	if evenNulls == 0 && leMatches*10 >= pairs*8 {
+		return binary.LittleEndian, true
+	}
+	if oddNulls == 0 && beMatches*10 >= pairs*8 {
+		return binary.BigEndian, true
+	}
+	return nil, false
+}
+
+func isASCIIPrintableOrWS(b byte) bool {
+	return (b >= 0x20 && b <= 0x7E) || b == '\n' || b == '\r' || b == '\t'
 }
 
 func isBinaryBytes(data []byte) bool {

@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,15 +19,22 @@ var (
 	weakPasswordPattern     = regexp.MustCompile(`(?i)(password|passwd|pwd|secret)\s*[:=]\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(\s|$)`)
 )
 
-func CheckConfigHygiene(root string) []Finding {
+func CheckConfigHygiene(root string) ([]Finding, error) {
 	var findings []Finding
+	var errs []error
 
 	envPath := filepath.Join(root, ".env")
 	if _, err := os.Stat(envPath); err == nil {
-		ignored := isEnvIgnoredInFile(filepath.Join(root, ".gitignore"))
-		if !ignored && gitutil.IsGitRepo(root) {
-			ignMap := gitutil.IgnoredFiles(root, []string{".env"})
-			ignored = ignMap[".env"]
+		var ignored bool
+		if gitutil.IsGitRepo(root) {
+			ignMap, ignErr := gitutil.IgnoredFiles(root, []string{".env"})
+			if ignErr != nil {
+				errs = append(errs, ignErr)
+			} else {
+				ignored = ignMap[".env"]
+			}
+		} else {
+			ignored = isEnvIgnoredInFile(filepath.Join(root, ".gitignore"))
 		}
 
 		if !ignored {
@@ -39,13 +47,19 @@ func CheckConfigHygiene(root string) []Finding {
 				Severity:    SeverityHigh,
 				FixHint:     "Add '.env' to your .gitignore file before committing.",
 			})
-			findings = append(findings, checkUnsafeEnvFlags(envPath)...)
+			unsafeFindings, uErr := checkUnsafeEnvFlags(envPath)
+			findings = append(findings, unsafeFindings...)
+			if uErr != nil {
+				errs = append(errs, uErr)
+			}
 		}
 
 		findings = append(findings, checkEnvExampleDrift(root, envPath)...)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("failed to stat .env: %w", err))
 	}
 
-	return findings
+	return findings, errors.Join(errs...)
 }
 
 func IsSensitiveEnvFile(relPath string) bool {
@@ -65,18 +79,20 @@ func IsDockerComposeFile(relPath string) bool {
 	return strings.HasPrefix(base, "docker-compose.") && (strings.HasSuffix(base, ".yml") || strings.HasSuffix(base, ".yaml"))
 }
 
-func CheckDockerComposeFile(fullPath, displayPath string) []Finding {
+func CheckDockerComposeFile(fullPath, displayPath string) ([]Finding, error) {
 	f, err := os.Open(fullPath)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("failed to open %s: %w", displayPath, err)
 	}
 	defer f.Close()
 	return CheckDockerComposeReader(f, displayPath)
 }
 
-func CheckDockerComposeReader(r io.Reader, displayPath string) []Finding {
+func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error) {
 	var findings []Finding
 	sc := bufio.NewScanner(r)
+	buf := make([]byte, 0, 64*1024)
+	sc.Buffer(buf, 512*1024)
 	lineNum := 0
 
 	for sc.Scan() {
@@ -124,7 +140,10 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) []Finding {
 		}
 	}
 
-	return findings
+	if err := sc.Err(); err != nil {
+		return findings, fmt.Errorf("error scanning %s (line %d): %w", displayPath, lineNum+1, err)
+	}
+	return findings, nil
 }
 
 func checkEnvExampleDrift(root, envPath string) []Finding {
@@ -202,18 +221,18 @@ func isEnvIgnoredInFile(gitignorePath string) bool {
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == ".env" || trimmed == ".env*" || trimmed == "*.env" {
+		if trimmed == ".env" || trimmed == "/.env" || trimmed == ".env*" || trimmed == "*.env" {
 			return true
 		}
 	}
 	return false
 }
 
-func checkUnsafeEnvFlags(envPath string) []Finding {
+func checkUnsafeEnvFlags(envPath string) ([]Finding, error) {
 	var findings []Finding
 	f, err := os.Open(envPath)
 	if err != nil {
-		return findings
+		return nil, fmt.Errorf("failed to read .env: %w", err)
 	}
 	defer f.Close()
 
@@ -221,7 +240,11 @@ func checkUnsafeEnvFlags(envPath string) []Finding {
 	lineNum := 0
 	for sc.Scan() {
 		lineNum++
-		line := strings.TrimSpace(sc.Text())
+		raw := sc.Text()
+		if strings.Contains(raw, "envguard:ignore") {
+			continue
+		}
+		line := strings.TrimSpace(raw)
 		if strings.HasPrefix(line, "#") || line == "" {
 			continue
 		}
@@ -239,5 +262,8 @@ func checkUnsafeEnvFlags(envPath string) []Finding {
 			})
 		}
 	}
-	return findings
+	if err := sc.Err(); err != nil {
+		return findings, fmt.Errorf("error scanning .env: %w", err)
+	}
+	return findings, nil
 }

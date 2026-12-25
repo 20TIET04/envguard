@@ -2,6 +2,7 @@ package gitutil
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -36,17 +37,71 @@ func HooksDir(dir string) (string, error) {
 	return p, nil
 }
 
-func StagedFiles(repoRoot string) ([]string, error) {
-	cmd := exec.Command("git", "-C", repoRoot, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-	out, err := cmd.Output()
+// GlobalHooksPath returns the global core.hooksPath if it is active (not overridden locally).
+func GlobalHooksPath(dir string) (string, bool) {
+	localCmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
+	if out, err := localCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return "", false
+	}
+	globalCmd := exec.Command("git", "-C", dir, "config", "--global", "--get", "core.hooksPath")
+	out, err := globalCmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("failed to list staged files: %w", err)
+		return "", false
+	}
+	p := strings.TrimSpace(string(out))
+	if p == "" {
+		return "", false
+	}
+	return p, true
+}
+
+// StagedFiles lists staged file paths (A, C, M, R, T), explicitly skipping git submodules (mode 160000).
+func StagedFiles(repoRoot string) ([]string, error) {
+	cmd := exec.Command("git", "-C", repoRoot, "diff", "--cached", "--raw", "--no-renames", "--diff-filter=ACMRT", "-z")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("failed to list staged files: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
+	tokens := bytes.Split(stdout.Bytes(), []byte{0})
 	var files []string
-	for _, entry := range bytes.Split(out, []byte{0}) {
-		if len(entry) > 0 {
-			files = append(files, string(entry))
+	for i := 0; i < len(tokens); {
+		meta := string(tokens[i])
+		if meta == "" {
+			i++
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 5 {
+			i++
+			continue
+		}
+		dstMode := fields[1]
+		status := fields[4]
+
+		var filePath string
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if i+2 >= len(tokens) {
+				break
+			}
+			filePath = string(tokens[i+2])
+			i += 3
+		} else {
+			if i+1 >= len(tokens) {
+				break
+			}
+			filePath = string(tokens[i+1])
+			i += 2
+		}
+
+		// Explicitly skip git submodules (gitlink mode 160000)
+		if dstMode == "160000" {
+			continue
+		}
+		if filePath != "" {
+			files = append(files, filePath)
 		}
 	}
 	return files, nil
@@ -54,13 +109,19 @@ func StagedFiles(repoRoot string) ([]string, error) {
 
 func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
 	cmd := exec.Command("git", "-C", repoRoot, "show", ":"+filepath.ToSlash(relPath))
-	return cmd.Output()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("failed to read staged content for %s: %w (%s)", relPath, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
 }
 
-func IgnoredFiles(dir string, relPaths []string) map[string]bool {
+func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
 	ignored := make(map[string]bool)
 	if len(relPaths) == 0 {
-		return ignored
+		return ignored, nil
 	}
 
 	normalized := make([]string, len(relPaths))
@@ -70,14 +131,22 @@ func IgnoredFiles(dir string, relPaths []string) map[string]bool {
 
 	cmd := exec.Command("git", "-C", dir, "check-ignore", "--stdin", "-z")
 	cmd.Stdin = strings.NewReader(strings.Join(normalized, "\x00") + "\x00")
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	_ = cmd.Run()
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		// git check-ignore exits with 1 when none of the paths are ignored
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return ignored, nil
+		}
+		return nil, fmt.Errorf("git check-ignore failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
 
 	for _, entry := range bytes.Split(stdout.Bytes(), []byte{0}) {
 		if len(entry) > 0 {
 			ignored[string(entry)] = true
 		}
 	}
-	return ignored
+	return ignored, nil
 }
