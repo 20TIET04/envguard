@@ -167,14 +167,27 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 	}
 
 	var findings []Finding
+	var yamlState yamlMultilineState
+	styles := commentStyles{hash: true, yamlBlocks: true, yamlQuotes: true}
+
 	for idx, line := range lines {
 		lineNum := idx + 1
+		inMultilineString := yamlState.nextLine(line, styles.yamlQuotes)
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		if trimmed == "" || (!inMultilineString && strings.HasPrefix(trimmed, "#")) {
 			continue
 		}
 
-		if dockerPrivilegedPattern.MatchString(line) && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-PRIVILEGED", displayPath) {
+		var ignoreAll bool
+		var ignoredRules map[string]bool
+		if !inMultilineString {
+			ignoreAll, ignoredRules = parseIgnoreDirectiveForLang(line, styles)
+		}
+		isIgnored := func(ruleID string) bool {
+			return ignoreAll || ignoredRules[ruleID]
+		}
+
+		if dockerPrivilegedPattern.MatchString(line) && !isIgnored("HYGIENE-DOCKER-PRIVILEGED") {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -186,7 +199,7 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if dockerHostNetworkPattern.MatchString(line) && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-HOST-NETWORK", displayPath) {
+		if dockerHostNetworkPattern.MatchString(line) && !isIgnored("HYGIENE-DOCKER-HOST-NETWORK") {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -198,7 +211,7 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if strings.Contains(line, "/var/run/docker.sock") && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-SOCKET", displayPath) {
+		if strings.Contains(line, "/var/run/docker.sock") && !isIgnored("HYGIENE-DOCKER-SOCKET") {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -210,7 +223,7 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if !shouldIgnoreRuleForPath(line, "HYGIENE-WEAK-PASSWORD", displayPath) {
+		if !isIgnored("HYGIENE-WEAK-PASSWORD") {
 			for _, m := range weakPasswordPattern.FindAllStringSubmatch(line, -1) {
 				if len(m) < 4 {
 					continue

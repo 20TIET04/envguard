@@ -258,7 +258,7 @@ func isLikelyPlaceholder(val string) bool {
 // these patterns in its ENTIRETY; values that merely contain "{{", "${" or
 // "}}" somewhere (e.g. real passwords like "Pass{{123!") are not templates.
 var templateReferencePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]*\}$`),  // ${VAR} (no ':' so ${VAR:-HardcodedPass} is still flagged)
+	regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.]*\}$`),   // ${VAR} (no ':' or '-' so ${VAR:-Default} / ${VAR-Default} are still flagged)
 	regexp.MustCompile(`^\{\{\s*[A-Za-z0-9_.-]+\s*\}\}$`),   // {{ var }}, {{.Values.db.pass}}
 	regexp.MustCompile(`^\$\{\{\s*[A-Za-z0-9_.-]+\s*\}\}$`), // ${{ secrets.DB_PASS }} (GitHub Actions)
 	regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*$`),        // $VAR
@@ -416,7 +416,7 @@ func isLikelyCodeIdentifier(val string) bool {
 // numeric or version suffix such as "2", "99", "2026", "V2", "v1.2" or "_v3".
 var (
 	pascalWordsPattern = regexp.MustCompile(`^((?:[A-Z][a-z]+)+)(?:[_-]?[Vv]?[0-9]+(?:[._][0-9]+)*)?$`)
-	camelWordsPattern  = regexp.MustCompile(`^[a-z]{2,}((?:[A-Z][a-z]+)+)(?:[_-]?[Vv]?[0-9]+(?:[._][0-9]+)*)?$`)
+	camelWordsPattern  = regexp.MustCompile(`^[a-z]{2,}[0-9]{0,4}((?:[A-Z][a-z]+)+)(?:[_-]?[Vv]?[0-9]+(?:[._][0-9]+)*)?$`)
 )
 
 // isPascalCaseWordsIdentifier reports whether val is a PascalCase identifier
@@ -448,13 +448,16 @@ func isCamelCaseWordsIdentifier(val string) bool {
 		return false
 	}
 	words := splitPascalWords(m[1])
-	vowelWords := 0
+	longWords, vowelWords := 0, 0
 	for _, w := range words {
+		if len(w) >= 3 {
+			longWords++
+		}
 		if strings.ContainsAny(strings.ToLower(w), "aeiouy") {
 			vowelWords++
 		}
 	}
-	return vowelWords*3 >= len(words)*2 && ShannonEntropy(val) < 4.5
+	return longWords*2 >= len(words) && vowelWords*3 >= len(words)*2 && ShannonEntropy(val) < 4.5
 }
 
 func splitPascalWords(s string) []string {
@@ -557,9 +560,9 @@ func isSlugLikeIdentifier(s string) bool {
 }
 
 // slugSegmentPattern matches a single lowercase slug segment: a plain word
-// ("profile"), a short number ("1", "2026"), or a word with a short numeric
-// suffix/prefix ("v2", "h1", "x86", "3d").
-var slugSegmentPattern = regexp.MustCompile(`^(?:[a-z]+|[0-9]{1,4}|[a-z]+[0-9]{1,3}|[0-9]{1,3}[a-z]+)$`)
+// ("profile"), a number/date ("1", "2026", "20261226"), or a word with a short
+// numeric suffix/prefix ("v2", "h1", "x86", "3d").
+var slugSegmentPattern = regexp.MustCompile(`^(?:[a-z]+|[0-9]{1,8}|[a-z]+[0-9]{1,3}|[0-9]{1,3}[a-z]+)$`)
 
 func isValidOpenAIKey(line string, startIdx int, secret string) bool {
 	if strings.HasPrefix(secret, "sk-ant-") {
@@ -590,7 +593,7 @@ func isValidOpenAIKey(line string, startIdx int, secret string) bool {
 	// Project/service-account keys legitimately contain many '-' / '_'
 	// characters (base64url alphabet), so the dash heuristic only applies to
 	// legacy "sk-" values, and only when they look like a lowercase slug.
-	if !scoped && strings.Count(body, "-") >= 4 && isSlugLikeIdentifier(body) {
+	if !scoped && strings.Count(body, "-") >= 2 && isSlugLikeIdentifier(body) {
 		return false
 	}
 	return ShannonEntropy(body) >= 3.8
@@ -644,17 +647,33 @@ func userInfoPasswordSeparator(userInfo string) int {
 	return strings.IndexByte(userInfo, ':')
 }
 
-func isTemplateDatabaseURL(u string) bool {
+// splitURLUserInfo splits a URL with userinfo into its scheme prefix ("proto://"),
+// userinfo, and host+rest using the LAST '@' within the authority component
+// (before the first '/', '?', or '#'). This handles both usernames containing '@'
+// (e.g. Azure "admin@server") and passwords containing literal '@'.
+func splitURLUserInfo(u string) (schemePrefix, userInfo, hostAndRest string, ok bool) {
 	idx := strings.Index(u, "://")
 	if idx == -1 {
-		return false
+		return "", "", "", false
 	}
 	rest := u[idx+3:]
-	atIdx := strings.Index(rest, "@")
+	authEnd := strings.IndexAny(rest, "/?#")
+	if authEnd == -1 {
+		authEnd = len(rest)
+	}
+	authority := rest[:authEnd]
+	atIdx := strings.LastIndexByte(authority, '@')
 	if atIdx == -1 {
+		return "", "", "", false
+	}
+	return u[:idx+3], authority[:atIdx], rest[atIdx+1:], true
+}
+
+func isTemplateDatabaseURL(u string) bool {
+	_, userInfo, _, ok := splitURLUserInfo(u)
+	if !ok {
 		return false
 	}
-	userInfo := rest[:atIdx]
 	colonIdx := userInfoPasswordSeparator(userInfo)
 	if colonIdx == -1 {
 		return false
@@ -772,14 +791,12 @@ func Redact(secret string) string {
 	if strings.HasPrefix(lower, "basic ") {
 		return "Basic ****"
 	}
-	if idx := strings.Index(s, "://"); idx != -1 {
-		rest := s[idx+3:]
-		if atIdx := strings.Index(rest, "@"); atIdx != -1 {
-			hostPart := rest[atIdx+1:]
+	if strings.Contains(s, "://") {
+		if prefix, _, hostPart, ok := splitURLUserInfo(s); ok {
 			if qIdx := strings.IndexAny(hostPart, "?#"); qIdx != -1 {
 				hostPart = hostPart[:qIdx] + "?****"
 			}
-			return s[:idx+3] + "****:****@" + hostPart
+			return prefix + "****:****@" + hostPart
 		}
 		if strings.HasPrefix(s, "https://hooks.slack.com/services/") {
 			return "https://hooks.slack.com/services/****"

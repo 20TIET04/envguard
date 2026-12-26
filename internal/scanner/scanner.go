@@ -48,7 +48,7 @@ var WarningWriter io.Writer = os.Stderr
 
 var (
 	ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
-	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^-)\s*[|>][+-]?\d*\s*$`)
+	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^-)\s*(?:(?:![^\s]+|&[^\s]+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?\s*$`)
 )
 
 type ScanOptions struct {
@@ -337,17 +337,18 @@ func readAllLines(r io.Reader) ([]string, error) {
 }
 
 type commentStyles struct {
-	hash           bool
-	slashSlash     bool
-	blockC         bool
-	html           bool
-	sqlDash        bool
-	backtickEscape bool
-	yamlBlocks     bool
-	yamlQuotes     bool
-	tripleQuotes   bool
-	multilineBT    bool
-	heredoc        bool
+	hash                bool
+	slashSlash          bool
+	blockC              bool
+	html                bool
+	sqlDash             bool
+	backtickEscape      bool
+	singleQuoteNoEscape bool
+	yamlBlocks          bool
+	yamlQuotes          bool
+	tripleQuotes        bool
+	multilineBT         bool
+	heredoc             bool
 }
 
 func isDockerfileName(base, ext string) bool {
@@ -379,7 +380,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 	case ".yml", ".yaml":
 		return commentStyles{hash: true, yamlBlocks: true, yamlQuotes: true}
 	case ".sh", ".bash", ".zsh":
-		return commentStyles{hash: true, heredoc: true}
+		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true}
 	case ".rb", ".ini", ".cfg", ".conf", ".pl", ".r", ".mk", ".properties", ".ps1":
 		return commentStyles{hash: true}
 	case ".txt":
@@ -463,7 +464,8 @@ func startsYAMLBlockScalar(line string) bool {
 }
 
 func updateTripleQuoteState(line, active string) (inStringForLine bool, nextActive string) {
-	return updateTripleQuoteStateForLang(line, active, commentStyles{hash: true, tripleQuotes: true})
+	inLine, next, _ := updateTripleQuoteStateForLang(line, active, false, commentStyles{hash: true, tripleQuotes: true})
+	return inLine, next
 }
 
 // findTripleQuoteClose returns the index of the closing triple quote q in line
@@ -481,15 +483,25 @@ func findTripleQuoteClose(line string, from int, q string) int {
 	return -1
 }
 
-func updateTripleQuoteStateForLang(line, active string, styles commentStyles) (inStringForLine bool, nextActive string) {
+func updateTripleQuoteStateForLang(line, active string, inBlockComment bool, styles commentStyles) (inStringForLine bool, nextActive string, nextBlockComment bool) {
 	cur := active
+	block := inBlockComment
 	inLine := cur != ""
 	inSingle, inDouble, escaped := false, false, false
 	for i := 0; i < len(line); i++ {
+		if block {
+			end := strings.Index(line[i:], "*/")
+			if end == -1 {
+				return inLine, cur, true
+			}
+			block = false
+			i = i + end + 1
+			continue
+		}
 		if cur != "" {
 			end := findTripleQuoteClose(line, i, cur)
 			if end == -1 {
-				return inLine, cur
+				return inLine, cur, false
 			}
 			cur = ""
 			i = end + 2
@@ -514,7 +526,7 @@ func updateTripleQuoteStateForLang(line, active string, styles commentStyles) (i
 			if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
 				end := strings.Index(line[i+2:], "*/")
 				if end == -1 {
-					break
+					return inLine, cur, true
 				}
 				i = i + 2 + end + 1
 				continue
@@ -531,21 +543,31 @@ func updateTripleQuoteStateForLang(line, active string, styles commentStyles) (i
 			inDouble = !inDouble
 		}
 	}
-	return inLine, cur
+	return inLine, cur, block
 }
 
-func updateBacktickState(line string, active bool, allowEscape bool) (startedInBacktick bool, nextActive bool) {
+func updateBacktickState(line string, active bool, inBlockComment bool, styles commentStyles) (startedInBacktick bool, nextActive bool, nextBlockComment bool) {
 	cur := active
+	block := inBlockComment
 	started := cur
 	inSingle, inDouble, escaped := false, false, false
 	for i := 0; i < len(line); i++ {
+		if block {
+			end := strings.Index(line[i:], "*/")
+			if end == -1 {
+				return started, cur, true
+			}
+			block = false
+			i = i + end + 1
+			continue
+		}
 		ch := line[i]
 		if cur {
 			if escaped {
 				escaped = false
 				continue
 			}
-			if allowEscape && ch == '\\' {
+			if styles.backtickEscape && ch == '\\' {
 				escaped = true
 				continue
 			}
@@ -562,8 +584,18 @@ func updateBacktickState(line string, active bool, allowEscape bool) (startedInB
 			escaped = true
 			continue
 		}
-		if !inSingle && !inDouble && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
-			break
+		if !inSingle && !inDouble {
+			if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+				break
+			}
+			if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+				end := strings.Index(line[i+2:], "*/")
+				if end == -1 {
+					return started, cur, true
+				}
+				i = i + 2 + end + 1
+				continue
+			}
 		}
 		if ch == '\'' && !inDouble {
 			inSingle = !inSingle
@@ -573,7 +605,7 @@ func updateBacktickState(line string, active bool, allowEscape bool) (startedInB
 			cur = true
 		}
 	}
-	return started, cur
+	return started, cur, block
 }
 
 // heredocSpec describes a pending shell heredoc terminator.
@@ -587,7 +619,7 @@ func isHeredocWordChar(c byte) bool {
 }
 
 // parseHeredocDelimiter parses the delimiter word following "<<" or "<<-"
-// starting at index i. Supports EOF, 'EOF', "EOF" and \EOF forms.
+// starting at index i. Supports EOF, 1EOF, 'EOF', "EOF" and \EOF forms.
 func parseHeredocDelimiter(line string, i int) (delim string, next int, ok bool) {
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 		i++
@@ -606,7 +638,7 @@ func parseHeredocDelimiter(line string, i int) (delim string, next int, ok bool)
 		i++
 	}
 	start := i
-	if i >= len(line) || !(line[i] == '_' || (line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= 'a' && line[i] <= 'z')) {
+	if i >= len(line) || !(line[i] == '_' || (line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= 'a' && line[i] <= 'z') || (line[i] >= '0' && line[i] <= '9')) {
 		return "", i, false
 	}
 	for i < len(line) && isHeredocWordChar(line[i]) {
@@ -749,6 +781,34 @@ func updateYAMLQuoteState(line string, active byte) (startedInQuote bool, next b
 	return started, cur
 }
 
+type yamlMultilineState struct {
+	inBlock      bool
+	parentIndent int
+	quote        byte
+}
+
+func (s *yamlMultilineState) nextLine(line string, trackQuotes bool) (inMultilineString bool) {
+	if s.quote != 0 {
+		// Continuation of a multi-line quoted scalar ("..." or '...').
+		_, s.quote = updateYAMLQuoteState(line, s.quote)
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if s.inBlock {
+		if trimmed == "" || leadingSpaces(line) > s.parentIndent {
+			return true
+		}
+		s.inBlock = false
+	}
+	if startsYAMLBlockScalar(line) {
+		s.inBlock = true
+		s.parentIndent = leadingSpaces(line)
+	} else if trackQuotes {
+		_, s.quote = updateYAMLQuoteState(line, 0)
+	}
+	return false
+}
+
 func privateKeyHashMaterial(lines []string, startIdx int, header string) string {
 	var b strings.Builder
 	b.WriteString(header)
@@ -777,11 +837,10 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 	styles := commentStylesForPath(displayPath)
 	var findings []Finding
 
-	inYAMLBlock := false
-	yamlParentIndent := 0
-	var yamlQuote byte
+	var yamlState yamlMultilineState
 	tripleQuote := ""
 	inBacktick := false
+	inBlockComment := false
 	var pendingHeredocs []heredocSpec
 
 	for idx, line := range lines {
@@ -789,25 +848,8 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 		inMultilineString := false
 
 		if styles.yamlBlocks {
-			if yamlQuote != 0 {
-				// Continuation of a multi-line quoted scalar ("..." or '...').
+			if yamlState.nextLine(line, styles.yamlQuotes) {
 				inMultilineString = true
-				_, yamlQuote = updateYAMLQuoteState(line, yamlQuote)
-			} else {
-				trimmed := strings.TrimSpace(line)
-				if inYAMLBlock {
-					if trimmed == "" || leadingSpaces(line) > yamlParentIndent {
-						inMultilineString = true
-					} else {
-						inYAMLBlock = false
-					}
-				}
-				if !inYAMLBlock && startsYAMLBlockScalar(line) {
-					inYAMLBlock = true
-					yamlParentIndent = leadingSpaces(line)
-				} else if !inMultilineString && styles.yamlQuotes {
-					_, yamlQuote = updateYAMLQuoteState(line, 0)
-				}
 			}
 		}
 
@@ -830,7 +872,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 
 		if styles.tripleQuotes {
 			var startedInTQ bool
-			startedInTQ, tripleQuote = updateTripleQuoteStateForLang(line, tripleQuote, styles)
+			startedInTQ, tripleQuote, inBlockComment = updateTripleQuoteStateForLang(line, tripleQuote, inBlockComment, styles)
 			if startedInTQ {
 				inMultilineString = true
 			}
@@ -838,7 +880,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 
 		if styles.multilineBT {
 			var startedInBT bool
-			startedInBT, inBacktick = updateBacktickState(line, inBacktick, styles.backtickEscape)
+			startedInBT, inBacktick, inBlockComment = updateBacktickState(line, inBacktick, inBlockComment, styles)
 			if startedInBT {
 				inMultilineString = true
 			}
@@ -976,7 +1018,7 @@ func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[s
 			escaped = false
 			continue
 		}
-		if ch == '\\' && (inDouble || inSingle || (inBacktick && styles.backtickEscape)) {
+		if ch == '\\' && (inDouble || (inSingle && !styles.singleQuoteNoEscape) || (inBacktick && styles.backtickEscape)) {
 			escaped = true
 			continue
 		}
@@ -1301,17 +1343,99 @@ func isUTF16TextRune(r rune) bool {
 	return r >= 0x20 && r <= 0x7E
 }
 
+// isCommonUTF16TextRune reports whether r belongs to common human-readable text
+// (ASCII printable/whitespace, CJK/Han/Hiragana/Katakana/Hangul and CJK/fullwidth
+// punctuation, or major alphabetic scripts) while rejecting unassigned code
+// points, surrogates, private-use areas, rare/archaic blocks, and random
+// non-ASCII symbols produced by binary data or byte-swapped UTF-16.
+func isCommonUTF16TextRune(r rune) bool {
+	if r == '\n' || r == '\r' || r == '\t' {
+		return true
+	}
+	if r >= 0x20 && r <= 0x7E {
+		return true
+	}
+	if r == unicode.ReplacementChar || !unicode.IsPrint(r) {
+		return false
+	}
+	if (r >= 0xD800 && r <= 0xF8FF) || (r >= 0xFFF0 && r <= 0xFFFF) {
+		return false
+	}
+	if (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3000 && r <= 0x30FF) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xFF01 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) {
+		return true
+	}
+	if unicode.In(r,
+		unicode.Latin,
+		unicode.Arabic,
+		unicode.Cyrillic,
+		unicode.Hebrew,
+		unicode.Greek,
+		unicode.Devanagari,
+		unicode.Thai,
+		unicode.Bengali,
+		unicode.Armenian,
+		unicode.Georgian,
+	) {
+		return true
+	}
+	if (r >= 0x2010 && r <= 0x2027) || (r >= 0x2030 && r <= 0x205E) {
+		return true
+	}
+	return false
+}
+
+func hasReadableText(sample []byte) bool {
+	for i := 0; i < len(sample); {
+		b := sample[i]
+		if b == 0 {
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if b > 0x20 && b < 0x7F {
+				return true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(sample[i:])
+		if r != utf8.RuneError && unicode.IsPrint(r) && !unicode.IsSpace(r) {
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
 func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 	if len(data) < 4 {
 		return nil, false
 	}
-	limit := len(data)
+	rawLimit := len(data)
 	truncated := false
-	if limit > 1024 {
-		limit = 1024
+	if rawLimit > 1024 {
+		rawLimit = 1024
 		truncated = true
 	}
-	limit -= limit % 2
+	utf8Sample := trimIncompleteTrailingUTF8(data[:rawLimit], truncated)
+	if len(utf8Sample) > 0 {
+		nullCount, controlCount, invalidUTF8 := analyzeUTF8Sample(utf8Sample)
+		// Readable UTF-8 (including short clean UTF-8 with smuggled NULs up to 35%)
+		// must not be misinterpreted as UTF-16. Note: pure ASCII UTF-16 has ~50%
+		// NUL bytes, and non-ASCII UTF-16 has control or invalid UTF-8 bytes.
+		if (nullCount+controlCount+invalidUTF8)*10 <= len(utf8Sample) {
+			return nil, false
+		}
+		if controlCount == 0 && invalidUTF8 == 0 && hasReadableText(utf8Sample) && nullCount*100 <= len(utf8Sample)*35 {
+			return nil, false
+		}
+	}
+
+	limit := rawLimit - (rawLimit % 2)
 	if limit < 4 {
 		return nil, false
 	}
@@ -1331,19 +1455,19 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 		}
 	}
 
-	evalUTF16 := func(order binary.ByteOrder) (printablePct, textPct int, ok bool) {
+	evalUTF16 := func(order binary.ByteOrder) (printablePct, textPct, commonPct int, ok bool) {
 		u16 := make([]uint16, pairs)
 		for i := 0; i < pairs; i++ {
 			u16[i] = order.Uint16(data[i*2 : i*2+2])
 			if u16[i] == 0 {
-				return 0, 0, false
+				return 0, 0, 0, false
 			}
 		}
 		runes := utf16.Decode(u16)
 		if len(runes) == 0 {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
-		printable, textRunes := 0, 0
+		printable, textRunes, commonRunes := 0, 0, 0
 		for _, r := range runes {
 			if r == unicode.ReplacementChar {
 				continue
@@ -1353,39 +1477,33 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 				if isUTF16TextRune(r) {
 					textRunes++
 				}
+				if isCommonUTF16TextRune(r) {
+					commonRunes++
+				}
 			}
 		}
 		printablePct = printable * 100 / len(runes)
 		textPct = textRunes * 100 / len(runes)
-		return printablePct, textPct, printablePct >= 85
+		commonPct = commonRunes * 100 / len(runes)
+		return printablePct, textPct, commonPct, printablePct >= 85
 	}
 
 	// Path 1: Classic ASCII/mixed UTF-16 where the high-byte lane has >= 20% NULs.
 	if oddNulls >= pairs/5 && oddNulls > evenNulls*2 {
-		if _, _, ok := evalUTF16(binary.LittleEndian); ok {
+		if _, _, _, ok := evalUTF16(binary.LittleEndian); ok {
 			return binary.LittleEndian, true
 		}
 	}
 	if evenNulls >= pairs/5 && evenNulls > oddNulls*2 {
-		if _, _, ok := evalUTF16(binary.BigEndian); ok {
+		if _, _, _, ok := evalUTF16(binary.BigEndian); ok {
 			return binary.BigEndian, true
 		}
 	}
 
-	// Path 2: Non-Latin BOM-less UTF-16 (e.g., >85% Arabic/Cyrillic/Hebrew/Greek
-	// in the first 1024 bytes) where NUL bytes are scarce. Only consider even-sized
-	// inputs that are NOT already valid printable UTF-8 text.
+	// Paths 2 & 3: Non-Latin BOM-less UTF-16 where NUL bytes are scarce.
+	// Only consider even-sized inputs without binary signatures that already
+	// failed the UTF-8 readability check above.
 	if len(data)%2 != 0 || pairs < 6 || hasBinarySignature(data) {
-		return nil, false
-	}
-	utf8Sample := trimIncompleteTrailingUTF8(data[:limit], truncated)
-	if len(utf8Sample) == 0 {
-		return nil, false
-	}
-	nullCount, controlCount, invalidUTF8 := analyzeUTF8Sample(utf8Sample)
-	// Readable UTF-8 (including UTF-8 with a few isolated smuggled NULs) must not
-	// be misinterpreted as UTF-16.
-	if (nullCount+controlCount+invalidUTF8)*10 <= len(utf8Sample) {
 		return nil, false
 	}
 
@@ -1393,30 +1511,33 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 	oddTop2, oddTop3 := top2And3Sum(&oddFreq)
 
 	type candidate struct {
-		order     binary.ByteOrder
-		ok        bool
-		margin    int
-		highNulls int
-		textPct   int
+		order        binary.ByteOrder
+		ok           bool
+		margin       int
+		highNulls    int
+		printablePct int
+		textPct      int
+		commonPct    int
 	}
 
+	// Path 2: Narrow-page non-Latin BMP scripts (e.g. Arabic 0x06, Cyrillic 0x04,
+	// Hebrew 0x05, Greek 0x03) whose high-byte lane concentrates in 1-3 pages.
 	scoreOrder := func(order binary.ByteOrder, highTop2, highTop3, lowTop2, highNulls int) candidate {
-		// High-byte lane of a non-Latin BMP script concentrates heavily in 1-3
-		// Unicode pages (e.g., 0x06 Arabic + 0x00 ASCII) and is at least as
-		// concentrated as the low-byte lane.
 		if highTop2*100 < pairs*65 || highTop3*100 < pairs*75 || highTop2 < lowTop2 {
 			return candidate{order: order}
 		}
-		printablePct, textPct, ok := evalUTF16(order)
+		printablePct, textPct, commonPct, ok := evalUTF16(order)
 		if !ok || printablePct < 90 || textPct < 80 {
 			return candidate{order: order}
 		}
 		return candidate{
-			order:     order,
-			ok:        true,
-			margin:    highTop2 - lowTop2,
-			highNulls: highNulls,
-			textPct:   textPct,
+			order:        order,
+			ok:           true,
+			margin:       highTop2 - lowTop2,
+			highNulls:    highNulls,
+			printablePct: printablePct,
+			textPct:      textPct,
+			commonPct:    commonPct,
 		}
 	}
 
@@ -1444,6 +1565,60 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 		}
 		if le.textPct != be.textPct {
 			if le.textPct > be.textPct {
+				return binary.LittleEndian, true
+			}
+			return binary.BigEndian, true
+		}
+	}
+
+	// Path 3: Broad-page BOM-less UTF-16 (e.g. CJK/Han spanning 0x4E-0x9F or
+	// Hangul 0xAC-0xD7) evaluated directly by decoded readability, preferring
+	// the byte order with higher common-text and printable ratios.
+	scoreBroad := func(order binary.ByteOrder, highNulls int) candidate {
+		printablePct, textPct, commonPct, ok := evalUTF16(order)
+		if !ok || printablePct < 95 || textPct < 90 || commonPct < 90 {
+			return candidate{order: order}
+		}
+		return candidate{
+			order:        order,
+			ok:           true,
+			highNulls:    highNulls,
+			printablePct: printablePct,
+			textPct:      textPct,
+			commonPct:    commonPct,
+		}
+	}
+
+	leBroad := scoreBroad(binary.LittleEndian, oddNulls)
+	beBroad := scoreBroad(binary.BigEndian, evenNulls)
+
+	if leBroad.ok && !beBroad.ok {
+		return binary.LittleEndian, true
+	}
+	if beBroad.ok && !leBroad.ok {
+		return binary.BigEndian, true
+	}
+	if leBroad.ok && beBroad.ok {
+		if leBroad.commonPct != beBroad.commonPct {
+			if leBroad.commonPct > beBroad.commonPct {
+				return binary.LittleEndian, true
+			}
+			return binary.BigEndian, true
+		}
+		if leBroad.printablePct != beBroad.printablePct {
+			if leBroad.printablePct > beBroad.printablePct {
+				return binary.LittleEndian, true
+			}
+			return binary.BigEndian, true
+		}
+		if leBroad.highNulls != beBroad.highNulls {
+			if leBroad.highNulls > beBroad.highNulls {
+				return binary.LittleEndian, true
+			}
+			return binary.BigEndian, true
+		}
+		if leBroad.textPct != beBroad.textPct {
+			if leBroad.textPct > beBroad.textPct {
 				return binary.LittleEndian, true
 			}
 			return binary.BigEndian, true
@@ -1477,10 +1652,15 @@ func isBinaryBytes(data []byte) bool {
 		return false
 	}
 
+	// When there is no binary signature and every non-NUL byte is clean readable
+	// UTF-8 text, allow up to 35% NUL bytes as long as actual readable text is
+	// present so short files padded with several NULs still get scanned.
+	if controlCount == 0 && invalidUTF8 == 0 {
+		return !hasReadableText(sample) || nullCount*100 > len(sample)*35
+	}
+
 	// Reject if non-NUL binary indicators (control chars + invalid UTF-8) exceed 5%
-	// or if total invalid/control/NUL bytes exceed 10% of the sample. This rejects
-	// true binary blobs while preventing 2+ smuggled NUL bytes in readable UTF-8
-	// text from bypassing scanning.
+	// or if total invalid/control/NUL bytes exceed 10% of the sample.
 	if (controlCount+invalidUTF8)*20 > len(sample) {
 		return true
 	}
