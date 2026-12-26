@@ -2,6 +2,25 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.2] - 2026-12-26
+
+### Security Fixes
+- **Database URL Redaction Leak & `@`-in-Userinfo Handling:** Added a shared URL authority splitter (`splitURLUserInfo`) that resolves credentials using the **last `@`** before the first `/`, `?`, or `#` across both `Redact` and `isTemplateDatabaseURL`. This prevents raw password leakage in CLI, `--json`, and `--sarif` outputs when usernames contain `@` (such as Azure `admin@server`) or passwords contain literal `@`, while accurately recognizing template passwords on `@`-bearing usernames without false positives.
+- **POSIX Default Expansion Bypass (`${VAR-default}`):** Removed `-` from the `${...}` template reference pattern so POSIX fallback expressions containing hardcoded secrets (`${VAR-secret}`) are no longer silently skipped as templates.
+
+### Detection Accuracy
+- **Technical CamelCase Prefixes:** Allowed short numeric suffixes in technical prefixes (e.g. `sha256`, `oauth2`, `base64`) inside `camelWordsPattern` / `isCamelCaseWordsIdentifier` so dotted identifiers like `auth.crypto.sha256HexDigestV2` are not flagged, while preserving random-token detection.
+- **Dated Release/SKU Slugs:** Widened numeric slug segments in `slugSegmentPattern` to up to 8 digits and generalized lowercase `sk-` slug filtering so dated identifiers like `sk-checkout-service-release-20261226` do not trigger false `OPENAI-API-KEY` alerts while real OpenAI keys remain detected.
+
+### Parser & Encoding Hardening
+- **YAML Block Scalars:** Updated `yamlBlockScalarPattern` to support indentation indicators before or after chomping markers (`|2-`, `>2+`) and optional YAML tags/anchors (`!!str |`, `&a |`).
+- **Multiline `/* ... */` Comment Tracking:** Tracked block-comment state across lines in `scanReader` and passed it to `updateTripleQuoteStateForLang` and `updateBacktickState` so `"""` or `` ` `` inside multiline block comments cannot desynchronize string tracking in Java, Go, or JS/TS.
+- **POSIX Shell Single Quotes:** Added `singleQuoteNoEscape` for `.sh`, `.bash`, and `.zsh` files so `\'` inside `'...'` is not treated as an escape sequence.
+- **Digit-Prefixed Heredoc Delimiters:** Allowed heredoc delimiters starting with digits (e.g. `<<1EOF`) in Shell and Dockerfile parsing.
+- **Docker Compose Multiline YAML Hygiene:** Tracked multiline quoted scalars and YAML block scalars inside `CheckDockerComposeReader` to block `envguard:ignore` smuggling.
+- **Short NUL-Padded UTF-8 & BOM-less CJK UTF-16:** Raised NUL tolerance (up to 35% with readable text present) in `isBinaryBytes` when there is no binary signature and zero control/invalid-UTF-8 bytes, and added decoded-readability scoring in `detectBOMlessUTF16` for BOM-less UTF-16LE/BE CJK text (spanning `0x4E`–`0x9F` and Hangul/Kana).
+- **Documentation:** Documented JavaScript regular expression literals containing quotes as a known limitation of line-oriented parsing in `SECURITY.md`.
+
 ## [v1.6.1] - 2026-12-26
 
 ### Regression Fixes

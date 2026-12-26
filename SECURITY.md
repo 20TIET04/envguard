@@ -21,3 +21,8 @@ If you discover a security vulnerability in `envguard` (such as a secret-redacti
    - Expected vs. actual behavior
 
 We aim to acknowledge reports within 72 hours and ship a fix as promptly as possible.
+
+## Known Limitations
+
+- **JavaScript Regular Expression Literals:** `envguard` uses a fast, line-oriented comment and string tracker rather than a full JavaScript AST/regex lexer. JavaScript regular expression literals that contain quote characters (such as `/'/` or `/"/`) are a known limitation of line-oriented parsing and may confuse quote-state tracking on the same line.
+
