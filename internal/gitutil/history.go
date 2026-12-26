@@ -7,21 +7,26 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 const zeroGitSHA = "0000000000000000000000000000000000000000"
 
-type HistoryBlob struct {
-	Commit  string
-	BlobSHA string
-	Path    string
+type HistoryPath struct {
+	Path   string
+	Commit string
 }
 
-// HistoryBlobs lists unique file blobs introduced across repository history.
-// When the same blob appears in multiple commits, it maps to the oldest commit
-// that introduced it. Submodules (mode 160000) are skipped.
+type HistoryBlob struct {
+	BlobSHA string
+	Paths   []HistoryPath
+}
+
+// HistoryBlobs lists unique file blobs introduced across repository history along
+// with every distinct path at which each blob appeared (mapped to the oldest
+// commit that introduced it at that path). Submodules (mode 160000) are skipped.
 func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 	check := exec.Command("git", "-C", repoRoot, "rev-list", "--all", "--max-count=1")
 	checkOut, checkErr := check.Output()
@@ -60,7 +65,8 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 		return nil, fmt.Errorf("failed to start git log: %w", err)
 	}
 
-	byBlob := make(map[string]*HistoryBlob)
+	// blobSHA -> (path -> oldestCommit)
+	byBlob := make(map[string]map[string]string)
 	var order []string
 	currentCommit := ""
 
@@ -89,18 +95,14 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 			continue
 		}
 
-		if existing, seen := byBlob[newSHA]; seen {
-			// git log walks newest-to-oldest, so updating records the oldest commit.
-			existing.Commit = currentCommit
-			existing.Path = filePath
-			continue
+		pathMap, seen := byBlob[newSHA]
+		if !seen {
+			pathMap = make(map[string]string)
+			byBlob[newSHA] = pathMap
+			order = append(order, newSHA)
 		}
-		byBlob[newSHA] = &HistoryBlob{
-			Commit:  currentCommit,
-			BlobSHA: newSHA,
-			Path:    filePath,
-		}
-		order = append(order, newSHA)
+		// git log walks newest-to-oldest, so overwriting records the oldest commit for this path.
+		pathMap[filePath] = currentCommit
 	}
 
 	scanErr := sc.Err()
@@ -114,7 +116,18 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 
 	result := make([]HistoryBlob, 0, len(order))
 	for _, sha := range order {
-		result = append(result, *byBlob[sha])
+		pm := byBlob[sha]
+		paths := make([]HistoryPath, 0, len(pm))
+		for p, c := range pm {
+			paths = append(paths, HistoryPath{Path: p, Commit: c})
+		}
+		sort.Slice(paths, func(i, j int) bool {
+			return paths[i].Path < paths[j].Path
+		})
+		result = append(result, HistoryBlob{
+			BlobSHA: sha,
+			Paths:   paths,
+		})
 	}
 	return result, nil
 }

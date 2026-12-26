@@ -1,7 +1,7 @@
 package scanner
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +19,7 @@ import (
 var (
 	dockerPrivilegedPattern  = regexp.MustCompile(`(?i)^\s*privileged\s*:\s*true\b`)
 	dockerHostNetworkPattern = regexp.MustCompile(`(?i)^\s*network_mode\s*:\s*["']?host["']?\b`)
-	weakPasswordPattern      = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)["']?\s*([:=])\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(?:[,;\s]|$)`)
+	weakPasswordPattern      = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)["']?\s*([:=])\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(?:[,;\s}\]]|$)`)
 )
 
 func CheckConfigHygiene(root string) ([]Finding, error) {
@@ -30,6 +30,7 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher) ([]Finding, error) 
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
+	isRepo := gitutil.IsGitRepo(root)
 
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -37,7 +38,7 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher) ([]Finding, error) 
 		}
 		if d.IsDir() {
 			if p != root {
-				if ignoredDirs[d.Name()] {
+				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
 				if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
@@ -68,7 +69,6 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher) ([]Finding, error) 
 	}
 	sort.Strings(envRelPaths)
 
-	isRepo := gitutil.IsGitRepo(root)
 	ignoredMap := map[string]bool{}
 	if isRepo {
 		var ignErr error
@@ -132,12 +132,15 @@ func IsDockerComposeFile(relPath string) bool {
 }
 
 func CheckDockerComposeFile(fullPath, displayPath string) ([]Finding, error) {
-	f, err := os.Open(fullPath)
+	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s: %w", displayPath, err)
 	}
-	defer f.Close()
-	return CheckDockerComposeReader(f, displayPath)
+	text, isBin := prepareTextContent(data)
+	if isBin {
+		return nil, nil
+	}
+	return CheckDockerComposeReader(bytes.NewReader(text), displayPath)
 }
 
 func redactWeakPasswordMatch(matches []string) string {
@@ -153,21 +156,20 @@ func redactWeakPasswordMatch(matches []string) string {
 }
 
 func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error) {
-	var findings []Finding
-	sc := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	sc.Buffer(buf, 512*1024)
-	lineNum := 0
+	lines, err := readAllLines(r)
+	if err != nil {
+		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
+	}
 
-	for sc.Scan() {
-		lineNum++
-		line := sc.Text()
+	var findings []Finding
+	for idx, line := range lines {
+		lineNum := idx + 1
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 
-		if dockerPrivilegedPattern.MatchString(line) && !shouldIgnoreRule(line, "HYGIENE-DOCKER-PRIVILEGED") {
+		if dockerPrivilegedPattern.MatchString(line) && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-PRIVILEGED", displayPath) {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -179,7 +181,7 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if dockerHostNetworkPattern.MatchString(line) && !shouldIgnoreRule(line, "HYGIENE-DOCKER-HOST-NETWORK") {
+		if dockerHostNetworkPattern.MatchString(line) && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-HOST-NETWORK", displayPath) {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -191,7 +193,7 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if strings.Contains(line, "/var/run/docker.sock") && !shouldIgnoreRule(line, "HYGIENE-DOCKER-SOCKET") {
+		if strings.Contains(line, "/var/run/docker.sock") && !shouldIgnoreRuleForPath(line, "HYGIENE-DOCKER-SOCKET", displayPath) {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
@@ -203,22 +205,26 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 			})
 		}
 
-		if m := weakPasswordPattern.FindStringSubmatch(line); len(m) >= 3 && !shouldIgnoreRule(line, "HYGIENE-WEAK-PASSWORD") {
-			findings = append(findings, Finding{
-				File:        displayPath,
-				Line:        lineNum,
-				RuleID:      "HYGIENE-WEAK-PASSWORD",
-				Description: "Weak or default password detected in compose file",
-				Match:       redactWeakPasswordMatch(m),
-				Severity:    SeverityHigh,
-				FixHint:     "Use a strong secret loaded from an environment variable (e.g., ${DB_PASSWORD}).",
-			})
+		if !shouldIgnoreRuleForPath(line, "HYGIENE-WEAK-PASSWORD", displayPath) {
+			for _, m := range weakPasswordPattern.FindAllStringSubmatch(line, -1) {
+				if len(m) < 4 {
+					continue
+				}
+				rawCredential := m[1] + m[2] + m[3]
+				findings = append(findings, Finding{
+					File:        displayPath,
+					Line:        lineNum,
+					RuleID:      "HYGIENE-WEAK-PASSWORD",
+					Description: "Weak or default password detected in compose file",
+					Match:       redactWeakPasswordMatch(m),
+					Severity:    SeverityHigh,
+					FixHint:     "Use a strong secret loaded from an environment variable (e.g., ${DB_PASSWORD}).",
+					secretHash:  hashSecret(rawCredential),
+				})
+			}
 		}
 	}
 
-	if err := sc.Err(); err != nil {
-		return findings, fmt.Errorf("error scanning %s (line %d): %w", displayPath, lineNum+1, err)
-	}
 	return findings, nil
 }
 
@@ -270,17 +276,23 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
 	}
 }
 
-func parseEnvKeys(path string) map[string]bool {
+func parseEnvKeys(p string) map[string]bool {
 	keys := make(map[string]bool)
-	f, err := os.Open(path)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return keys
 	}
-	defer f.Close()
+	text, isBin := prepareTextContent(data)
+	if isBin {
+		return keys
+	}
 
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	lines, err := readAllLines(bytes.NewReader(text))
+	if err != nil {
+		return keys
+	}
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -357,25 +369,27 @@ func isRelPathIgnoredInFile(gitignorePath, subRel string) bool {
 }
 
 func checkUnsafeEnvFlags(envPath, displayPath string) ([]Finding, error) {
-	f, err := os.Open(envPath)
+	data, err := os.ReadFile(envPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", displayPath, err)
 	}
-	defer f.Close()
-	return checkUnsafeEnvFlagsReader(f, displayPath)
+	text, isBin := prepareTextContent(data)
+	if isBin {
+		return nil, nil
+	}
+	return checkUnsafeEnvFlagsReader(bytes.NewReader(text), displayPath)
 }
 
 func checkUnsafeEnvFlagsReader(r io.Reader, displayPath string) ([]Finding, error) {
-	var findings []Finding
-	sc := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	sc.Buffer(buf, 512*1024)
+	lines, err := readAllLines(r)
+	if err != nil {
+		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
+	}
 
-	lineNum := 0
-	for sc.Scan() {
-		lineNum++
-		raw := sc.Text()
-		if shouldIgnoreRule(raw, "HYGIENE-DEBUG-ENABLED") {
+	var findings []Finding
+	for idx, raw := range lines {
+		lineNum := idx + 1
+		if shouldIgnoreRuleForPath(raw, "HYGIENE-DEBUG-ENABLED", displayPath) {
 			continue
 		}
 		line := strings.TrimSpace(raw)
@@ -383,8 +397,8 @@ func checkUnsafeEnvFlagsReader(r io.Reader, displayPath string) ([]Finding, erro
 			continue
 		}
 
-		if idx := strings.Index(line, " #"); idx != -1 {
-			line = strings.TrimSpace(line[:idx])
+		if cIdx := strings.Index(line, " #"); cIdx != -1 {
+			line = strings.TrimSpace(line[:cIdx])
 		}
 
 		upper := strings.ToUpper(strings.ReplaceAll(line, " ", ""))
@@ -399,9 +413,6 @@ func checkUnsafeEnvFlagsReader(r io.Reader, displayPath string) ([]Finding, erro
 				FixHint:     "Ensure DEBUG=false in production environments.",
 			})
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return findings, fmt.Errorf("error scanning %s: %w", displayPath, err)
 	}
 	return findings, nil
 }

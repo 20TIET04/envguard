@@ -12,18 +12,33 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
 
-var ignoredDirs = map[string]bool{
+var alwaysIgnoredDirs = map[string]bool{
 	".git":         true,
 	"node_modules": true,
 	"vendor":       true,
-	"dist":         true,
-	"build":        true,
 	".venv":        true,
+}
+
+var nonRepoIgnoredDirs = map[string]bool{
+	"dist":  true,
+	"build": true,
+}
+
+func shouldSkipWalkDir(name string, isGitRepo bool) bool {
+	if alwaysIgnoredDirs[name] {
+		return true
+	}
+	if !isGitRepo && nonRepoIgnoredDirs[name] {
+		return true
+	}
+	return false
 }
 
 const maxFileSizeBytes = 5 << 20
@@ -31,7 +46,14 @@ const maxFileSizeBytes = 5 << 20
 // WarningWriter receives non-fatal scan warnings (such as skipped oversized files).
 var WarningWriter io.Writer = os.Stderr
 
-var ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
+var (
+	ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
+	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^-)\s*[|>][+-]?\d*\s*$`)
+)
+
+type ScanOptions struct {
+	NoIgnore bool
+}
 
 type fileEntry struct {
 	fullPath string
@@ -52,7 +74,7 @@ func isOversizedBinaryFile(fullPath string) (bool, error) {
 	}
 	defer f.Close()
 
-	buf := make([]byte, 512)
+	buf := make([]byte, 4096)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return false, err
@@ -68,14 +90,22 @@ func oversizedFileFinding(relPath string, size int64) Finding {
 		RuleID:      "SCAN-FILE-TOO-LARGE",
 		Description: fmt.Sprintf("Text file exceeds %d byte scan limit and was not scanned", maxFileSizeBytes),
 		Match:       fmt.Sprintf("%d bytes", size),
-		Severity:    SeverityMedium,
+		Severity:    SeverityHigh,
 		FixHint:     "Review this large text file for secrets, split it, or add it explicitly to .envguardignore if safe.",
 	}
 }
 
 func ScanDir(root string) ([]Finding, error) {
+	return ScanDirWithOptions(root, ScanOptions{})
+}
+
+func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	rules := DefaultRules()
-	matcher := LoadIgnoreMatcher(root)
+	matcher := &IgnoreMatcher{}
+	if !opts.NoIgnore {
+		matcher = LoadIgnoreMatcher(root)
+	}
+	isRepo := gitutil.IsGitRepo(root)
 	var findings []Finding
 	var scanErrs []error
 
@@ -95,10 +125,9 @@ func ScanDir(root string) ([]Finding, error) {
 
 		if d.IsDir() {
 			if path != root {
-				if ignoredDirs[d.Name()] {
+				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
-				// Skip git submodules and nested git repositories so git check-ignore does not fail with exit 128.
 				if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
 					return filepath.SkipDir
 				}
@@ -132,7 +161,7 @@ func ScanDir(root string) ([]Finding, error) {
 	}
 
 	ignored := map[string]bool{}
-	if gitutil.IsGitRepo(root) {
+	if isRepo {
 		var ignErr error
 		ignored, ignErr = gitutil.IgnoredFiles(root, relPaths)
 		if ignErr != nil {
@@ -188,9 +217,13 @@ func ScanDir(root string) ([]Finding, error) {
 	return findings, errors.Join(scanErrs...)
 }
 
-// ScanStaged scans only content currently staged in the Git index,
-// decoupled from unstaged working-directory files.
 func ScanStaged(dir string) ([]Finding, error) {
+	return ScanStagedWithOptions(dir, ScanOptions{})
+}
+
+// ScanStagedWithOptions scans only content currently staged in the Git index,
+// decoupled from unstaged working-directory files.
+func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 	repoRoot, err := gitutil.RepoRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
@@ -202,9 +235,13 @@ func ScanStaged(dir string) ([]Finding, error) {
 	}
 
 	rules := DefaultRules()
-	matcher, mErr := LoadStagedIgnoreMatcher(repoRoot)
-	if mErr != nil {
-		return nil, fmt.Errorf("failed to load staged .envguardignore: %w", mErr)
+	matcher := &IgnoreMatcher{}
+	if !opts.NoIgnore {
+		var mErr error
+		matcher, mErr = LoadStagedIgnoreMatcher(repoRoot)
+		if mErr != nil {
+			return nil, fmt.Errorf("failed to load staged .envguardignore: %w", mErr)
+		}
 	}
 	var findings []Finding
 	var scanErrs []error
@@ -237,8 +274,8 @@ func ScanStaged(dir string) ([]Finding, error) {
 		}
 		if len(content) > maxFileSizeBytes {
 			sample := content
-			if len(sample) > 512 {
-				sample = sample[:512]
+			if len(sample) > 4096 {
+				sample = sample[:4096]
 			}
 			if _, isBin := prepareTextContent(sample); isBin {
 				continue
@@ -279,20 +316,285 @@ func ScanStaged(dir string) ([]Finding, error) {
 	return findings, errors.Join(scanErrs...)
 }
 
-func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error) {
-	var findings []Finding
-	sc := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	sc.Buffer(buf, 512*1024)
+func readAllLines(r io.Reader) ([]string, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var lines []string
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return lines, err
+		}
+		if line != "" {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			lines = append(lines, line)
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	return lines, nil
+}
 
-	lineNum := 0
-	for sc.Scan() {
-		lineNum++
-		line := sc.Text()
+type commentStyles struct {
+	hash           bool
+	slashSlash     bool
+	blockC         bool
+	html           bool
+	sqlDash        bool
+	backtickEscape bool
+	yamlBlocks     bool
+	tripleQuotes   bool
+	multilineBT    bool
+}
 
-		ignoreAll, ignoredRules := parseIgnoreDirective(line)
-		if ignoreAll {
+func commentStylesForPath(displayPath string) commentStyles {
+	base := strings.ToLower(filepath.Base(displayPath))
+	ext := strings.ToLower(filepath.Ext(base))
+
+	if base == "dockerfile" || base == "makefile" || strings.HasPrefix(base, ".env") {
+		return commentStyles{hash: true}
+	}
+
+	switch ext {
+	case ".json":
+		return commentStyles{}
+	case ".yml", ".yaml":
+		return commentStyles{hash: true, yamlBlocks: true}
+	case ".sh", ".bash", ".zsh", ".rb", ".ini", ".cfg", ".conf", ".pl", ".r", ".mk", ".properties", ".ps1", ".dockerfile":
+		return commentStyles{hash: true}
+	case ".py", ".toml":
+		return commentStyles{hash: true, tripleQuotes: true}
+	case ".go":
+		return commentStyles{slashSlash: true, blockC: true, multilineBT: true}
+	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
+		return commentStyles{slashSlash: true, blockC: true, backtickEscape: true, multilineBT: true}
+	case ".java", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rs", ".zig", ".proto", ".jsonc":
+		return commentStyles{slashSlash: true, blockC: true}
+	case ".kt", ".kts", ".scala", ".groovy", ".swift", ".dart":
+		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
+	case ".php", ".tf", ".tfvars":
+		return commentStyles{hash: true, slashSlash: true, blockC: true}
+	case ".css", ".scss", ".less":
+		return commentStyles{blockC: true}
+	case ".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl":
+		return commentStyles{sqlDash: true, blockC: true}
+	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".vue", ".svelte", ".xhtml":
+		return commentStyles{html: true}
+	default:
+		// Generic text files: allow common comment forms, never POSIX "--".
+		return commentStyles{hash: true, slashSlash: true, blockC: true, html: true, backtickEscape: true}
+	}
+}
+
+func leadingSpaces(line string) int {
+	n := 0
+	for i := 0; i < len(line); i++ {
+		if line[i] == ' ' {
+			n++
+		} else if line[i] == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func stripYAMLTrailingComment(line string) string {
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
 			continue
+		}
+		if ch == '\\' && inDouble {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func startsYAMLBlockScalar(line string) bool {
+	clean := strings.TrimSpace(stripYAMLTrailingComment(line))
+	if clean == "" || strings.HasPrefix(clean, "#") {
+		return false
+	}
+	return yamlBlockScalarPattern.MatchString(clean)
+}
+
+func updateTripleQuoteState(line, active string) (inStringForLine bool, nextActive string) {
+	cur := active
+	inLine := cur != ""
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(line); i++ {
+		if cur != "" {
+			if line[i] == '\\' {
+				i++
+				continue
+			}
+			if strings.HasPrefix(line[i:], cur) {
+				cur = ""
+				i += 2
+			}
+			continue
+		}
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		if !inSingle && !inDouble && ch == '#' {
+			break
+		}
+		if !inSingle && !inDouble && (strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`)) {
+			cur = line[i : i+3]
+			i += 2
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		}
+	}
+	return inLine, cur
+}
+
+func updateBacktickState(line string, active bool, allowEscape bool) (startedInBacktick bool, nextActive bool) {
+	cur := active
+	started := cur
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if cur {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if allowEscape && ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '`' {
+				cur = false
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		if !inSingle && !inDouble && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if ch == '`' && !inSingle && !inDouble {
+			cur = true
+		}
+	}
+	return started, cur
+}
+
+func privateKeyHashMaterial(lines []string, startIdx int, header string) string {
+	var b strings.Builder
+	b.WriteString(header)
+	collected := 0
+	for i := startIdx + 1; i < len(lines) && collected < 4; i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		b.WriteByte('\n')
+		b.WriteString(t)
+		collected++
+		if strings.Contains(t, "-----END ") {
+			break
+		}
+	}
+	return b.String()
+}
+
+func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error) {
+	lines, err := readAllLines(r)
+	if err != nil {
+		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
+	}
+
+	styles := commentStylesForPath(displayPath)
+	var findings []Finding
+
+	inYAMLBlock := false
+	yamlParentIndent := 0
+	tripleQuote := ""
+	inBacktick := false
+
+	for idx, line := range lines {
+		lineNum := idx + 1
+		inMultilineString := false
+
+		if styles.yamlBlocks {
+			trimmed := strings.TrimSpace(line)
+			if inYAMLBlock {
+				if trimmed == "" || leadingSpaces(line) > yamlParentIndent {
+					inMultilineString = true
+				} else {
+					inYAMLBlock = false
+				}
+			}
+			if !inYAMLBlock && startsYAMLBlockScalar(line) {
+				inYAMLBlock = true
+				yamlParentIndent = leadingSpaces(line)
+			}
+		}
+
+		if styles.tripleQuotes {
+			var startedInTQ bool
+			startedInTQ, tripleQuote = updateTripleQuoteState(line, tripleQuote)
+			if startedInTQ {
+				inMultilineString = true
+			}
+		}
+
+		if styles.multilineBT {
+			var startedInBT bool
+			startedInBT, inBacktick = updateBacktickState(line, inBacktick, styles.backtickEscape)
+			if startedInBT {
+				inMultilineString = true
+			}
+		}
+
+		var ignoreAll bool
+		var ignoredRules map[string]bool
+		if !inMultilineString {
+			ignoreAll, ignoredRules = parseIgnoreDirectiveForLang(line, styles)
+			if ignoreAll {
+				continue
+			}
 		}
 
 		var matchedSecrets []string
@@ -300,21 +602,47 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 			if ignoredRules[rule.ID] {
 				continue
 			}
-			allMatches := rule.Pattern.FindAllStringSubmatch(line, -1)
-			for _, m := range allMatches {
-				if len(m) == 0 {
+			allIdx := rule.Pattern.FindAllStringSubmatchIndex(line, -1)
+			for _, loc := range allIdx {
+				if len(loc) < 2 {
 					continue
 				}
-				secret := m[0]
-				if rule.SecretGroup > 0 && rule.SecretGroup < len(m) {
-					secret = m[rule.SecretGroup]
+				start, end := loc[0], loc[1]
+				if rule.SecretGroup > 0 && rule.SecretGroup*2+1 < len(loc) {
+					gs, ge := loc[rule.SecretGroup*2], loc[rule.SecretGroup*2+1]
+					if gs >= 0 && ge >= gs {
+						start, end = gs, ge
+					}
 				}
-				if secret == "" {
+				if start < 0 || end <= start {
 					continue
 				}
-				if rule.ID == "OPENAI-API-KEY" && (strings.HasPrefix(secret, "sk-ant-") || !hasDigitOrUpper(secret)) {
-					continue
+				secret := line[start:end]
+
+				switch rule.ID {
+				case "OPENAI-API-KEY":
+					if !isValidOpenAIKey(line, loc[0], secret) {
+						continue
+					}
+				case "TWILIO-API-KEY":
+					if !isValidTwilioKey(secret) {
+						continue
+					}
+				case "AUTH-HEADER-SECRET":
+					if !isValidAuthHeaderSecret(secret) {
+						continue
+					}
+				case "DATABASE-URL-SECRET":
+					if isTemplateDatabaseURL(secret) {
+						continue
+					}
 				}
+
+				hashInput := secret
+				if rule.ID == "PRIVATE-KEY" {
+					hashInput = privateKeyHashMaterial(lines, idx, secret)
+				}
+
 				findings = append(findings, Finding{
 					File:        displayPath,
 					Line:        lineNum,
@@ -323,6 +651,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 					Match:       Redact(secret),
 					Severity:    rule.Severity,
 					FixHint:     "Move this secret to an ignored .env file or secret manager and rotate the key.",
+					secretHash:  hashSecret(hashInput),
 				})
 				matchedSecrets = append(matchedSecrets, secret)
 			}
@@ -340,15 +669,13 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 					Description: "Potential hardcoded secret detected via high entropy",
 					Match:       Redact(secret),
 					Severity:    SeverityHigh,
-					FixHint:     "Verify if this is a real secret; if safe, append '// envguard:ignore:HIGH-ENTROPY-SECRET' in a comment.",
+					FixHint:     "Verify if this is a real secret; if safe, append an inline comment with 'envguard:ignore:HIGH-ENTROPY-SECRET'.",
+					secretHash:  hashSecret(secret),
 				})
 			}
 		}
 	}
 
-	if err := sc.Err(); err != nil {
-		return findings, fmt.Errorf("error scanning %s (line %d): %w", displayPath, lineNum+1, err)
-	}
 	return findings, nil
 }
 
@@ -362,7 +689,11 @@ func isCoveredByRuleMatch(candidate string, matched []string) bool {
 }
 
 func shouldIgnoreRule(line, ruleID string) bool {
-	ignoreAll, ignoredRules := parseIgnoreDirective(line)
+	return shouldIgnoreRuleForPath(line, ruleID, "")
+}
+
+func shouldIgnoreRuleForPath(line, ruleID, displayPath string) bool {
+	ignoreAll, ignoredRules := parseIgnoreDirectiveForLang(line, commentStylesForPath(displayPath))
 	if ignoreAll {
 		return true
 	}
@@ -370,6 +701,14 @@ func shouldIgnoreRule(line, ruleID string) bool {
 }
 
 func parseIgnoreDirective(line string) (bool, map[string]bool) {
+	return parseIgnoreDirectiveForLang(line, commentStylesForPath(""))
+}
+
+func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[string]bool) {
+	if !styles.hash && !styles.slashSlash && !styles.blockC && !styles.html && !styles.sqlDash {
+		return false, nil
+	}
+
 	inSingle := false
 	inDouble := false
 	inBacktick := false
@@ -381,7 +720,7 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			escaped = false
 			continue
 		}
-		if ch == '\\' && !inSingle && !inBacktick {
+		if ch == '\\' && (inDouble || inSingle || (inBacktick && styles.backtickEscape)) {
 			escaped = true
 			continue
 		}
@@ -401,17 +740,17 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			continue
 		}
 
-		if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+		if styles.hash && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 			return matchIgnoreCommentBody(line[i+1:])
 		}
 
-		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+		if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			if i == 0 || line[i-1] != ':' {
 				return matchIgnoreCommentBody(line[i+2:])
 			}
 		}
 
-		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+		if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
 			end := strings.Index(line[i+2:], "*/")
 			if end != -1 {
 				body := line[i+2 : i+2+end]
@@ -424,7 +763,7 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			return matchIgnoreCommentBody(line[i+2:])
 		}
 
-		if ch == '<' && strings.HasPrefix(line[i:], "<!--") {
+		if styles.html && ch == '<' && strings.HasPrefix(line[i:], "<!--") {
 			end := strings.Index(line[i+4:], "-->")
 			if end != -1 {
 				body := line[i+4 : i+4+end]
@@ -437,7 +776,7 @@ func parseIgnoreDirective(line string) (bool, map[string]bool) {
 			return matchIgnoreCommentBody(line[i+4:])
 		}
 
-		if ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
+		if styles.sqlDash && ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
 			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
 				return matchIgnoreCommentBody(line[i+2:])
 			}
@@ -470,6 +809,22 @@ func matchIgnoreCommentBody(body string) (bool, map[string]bool) {
 }
 
 func prepareTextContent(data []byte) ([]byte, bool) {
+	// Check 4-byte UTF-32 BOMs BEFORE 2-byte UTF-16 BOMs (FF FE 00 00 starts with FF FE).
+	if len(data) >= 4 {
+		if data[0] == 0xFF && data[1] == 0xFE && data[2] == 0x00 && data[3] == 0x00 {
+			return decodeUTF32(data[4:], binary.LittleEndian), false
+		}
+		if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0xFE && data[3] == 0xFF {
+			return decodeUTF32(data[4:], binary.BigEndian), false
+		}
+	}
+
+	// Strip UTF-8 BOM if present.
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		data = data[3:]
+	}
+
+	// Check 2-byte UTF-16 BOMs.
 	if len(data) >= 2 {
 		if data[0] == 0xFF && data[1] == 0xFE {
 			return decodeUTF16(data[2:], binary.LittleEndian), false
@@ -479,6 +834,10 @@ func prepareTextContent(data []byte) ([]byte, bool) {
 		}
 	}
 
+	if order, ok := detectBOMlessUTF32(data); ok {
+		return decodeUTF32(data, order), false
+	}
+
 	if order, ok := detectBOMlessUTF16(data); ok {
 		return decodeUTF16(data, order), false
 	}
@@ -486,7 +845,70 @@ func prepareTextContent(data []byte) ([]byte, bool) {
 	if isBinaryBytes(data) {
 		return nil, true
 	}
+
+	// Replace any isolated smuggled NUL byte in otherwise printable text so regex matching continues.
+	if bytes.IndexByte(data, 0) != -1 {
+		cleaned := bytes.ReplaceAll(data, []byte{0}, []byte{' '})
+		return cleaned, false
+	}
 	return data, false
+}
+
+func decodeUTF32(b []byte, order binary.ByteOrder) []byte {
+	n := len(b) / 4
+	var out bytes.Buffer
+	out.Grow(n)
+	for i := 0; i < n; i++ {
+		cp := order.Uint32(b[i*4 : i*4+4])
+		if cp <= unicode.MaxRune && !(cp >= 0xD800 && cp <= 0xDFFF) {
+			out.WriteRune(rune(cp))
+		} else {
+			out.WriteRune(unicode.ReplacementChar)
+		}
+	}
+	return out.Bytes()
+}
+
+func detectBOMlessUTF32(data []byte) (binary.ByteOrder, bool) {
+	if len(data) < 8 {
+		return nil, false
+	}
+	limit := len(data)
+	if limit > 1024 {
+		limit = 1024
+	}
+	limit -= limit % 4
+	if limit < 8 {
+		return nil, false
+	}
+
+	check := func(order binary.ByteOrder) bool {
+		quads := limit / 4
+		validText := 0
+		highZero := 0
+		for i := 0; i < limit; i += 4 {
+			cp := order.Uint32(data[i : i+4])
+			if cp == 0 || cp > unicode.MaxRune || (cp >= 0xD800 && cp <= 0xDFFF) {
+				return false
+			}
+			if cp <= 0xFFFF {
+				highZero++
+			}
+			r := rune(cp)
+			if unicode.IsPrint(r) || r == '\n' || r == '\r' || r == '\t' {
+				validText++
+			}
+		}
+		return highZero*10 >= quads*9 && validText*10 >= quads*8
+	}
+
+	if check(binary.LittleEndian) {
+		return binary.LittleEndian, true
+	}
+	if check(binary.BigEndian) {
+		return binary.BigEndian, true
+	}
+	return nil, false
 }
 
 func decodeUTF16(b []byte, order binary.ByteOrder) []byte {
@@ -503,8 +925,8 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 		return nil, false
 	}
 	limit := len(data)
-	if limit > 512 {
-		limit = 512
+	if limit > 1024 {
+		limit = 1024
 	}
 	limit -= limit % 2
 	if limit < 4 {
@@ -512,42 +934,91 @@ func detectBOMlessUTF16(data []byte) (binary.ByteOrder, bool) {
 	}
 
 	pairs := limit / 2
-	leMatches, beMatches := 0, 0
 	evenNulls, oddNulls := 0, 0
-
 	for i := 0; i < limit; i += 2 {
-		b0, b1 := data[i], data[i+1]
-		if b0 == 0 {
+		if data[i] == 0 {
 			evenNulls++
 		}
-		if b1 == 0 {
+		if data[i+1] == 0 {
 			oddNulls++
-		}
-		if isASCIIPrintableOrWS(b0) && b1 == 0 {
-			leMatches++
-		}
-		if b0 == 0 && isASCIIPrintableOrWS(b1) {
-			beMatches++
 		}
 	}
 
-	if evenNulls == 0 && leMatches*10 >= pairs*8 {
+	isValidUTF16Text := func(order binary.ByteOrder) bool {
+		u16 := make([]uint16, pairs)
+		for i := 0; i < pairs; i++ {
+			u16[i] = order.Uint16(data[i*2 : i*2+2])
+			if u16[i] == 0 {
+				return false
+			}
+		}
+		runes := utf16.Decode(u16)
+		if len(runes) == 0 {
+			return false
+		}
+		valid := 0
+		for _, r := range runes {
+			if r != unicode.ReplacementChar && (unicode.IsPrint(r) || r == '\n' || r == '\r' || r == '\t') {
+				valid++
+			}
+		}
+		return valid*100 >= len(runes)*85
+	}
+
+	if oddNulls >= pairs/5 && oddNulls > evenNulls*2 && isValidUTF16Text(binary.LittleEndian) {
 		return binary.LittleEndian, true
 	}
-	if oddNulls == 0 && beMatches*10 >= pairs*8 {
+	if evenNulls >= pairs/5 && evenNulls > oddNulls*2 && isValidUTF16Text(binary.BigEndian) {
 		return binary.BigEndian, true
 	}
 	return nil, false
 }
 
-func isASCIIPrintableOrWS(b byte) bool {
-	return (b >= 0x20 && b <= 0x7E) || b == '\n' || b == '\r' || b == '\t'
-}
-
 func isBinaryBytes(data []byte) bool {
 	limit := len(data)
-	if limit > 512 {
-		limit = 512
+	if limit > 4096 {
+		limit = 4096
 	}
-	return bytes.IndexByte(data[:limit], 0) != -1
+	sample := data[:limit]
+	if limit == 0 {
+		return false
+	}
+
+	nullCount := bytes.Count(sample, []byte{0})
+	if nullCount == 0 {
+		return false
+	}
+	if nullCount >= 2 {
+		return true
+	}
+
+	// Exactly one NUL byte in sample: treat as text if the rest is overwhelmingly valid printable text
+	// (prevents single-NUL-byte smuggling bypasses while still rejecting true binary headers).
+	controlCount := 0
+	invalidUTF8 := 0
+	for i := 0; i < len(sample); {
+		b := sample[i]
+		if b == 0 {
+			controlCount++
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if (b < 0x20 && b != '\n' && b != '\r' && b != '\t' && b != '\f' && b != '\b') || b == 0x7F {
+				controlCount++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(sample[i:])
+		if r == utf8.RuneError && size == 1 {
+			invalidUTF8++
+			i++
+			continue
+		}
+		i += size
+	}
+
+	bad := controlCount + invalidUTF8
+	return bad*20 > len(sample)
 }

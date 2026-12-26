@@ -30,16 +30,16 @@ $ envguard scan .
 
 ## Features
 
-- **Secret Scanning (23 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, private keys, and database/AMQP/Redis URLs — plus CamelCase/JSON/env variable detection, multi-secret line scanning, UTF-16 decoding, and dual-threshold Shannon Entropy (hex & mixed secrets) with placeholder filtering.
-- **Git History Scanning (`--history`):** Streams unique Git blobs via `git cat-file --batch` to uncover secrets and `.env` files committed in past revisions — even after deletion — with optional `--max-commits` depth control.
-- **Incremental Adoption via Baselines (`--baseline`):** Snapshot legacy findings as secret-free SHA-256 fingerprints (`--write-baseline`) so CI fails only when new leaks are introduced.
+- **Secret Scanning (26 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe (live keys & `whsec_` webhooks), Twilio, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, `Authorization` headers (`Bearer`/`Basic`), private keys, and database/AMQP/Redis URLs — plus Go `:=`/CamelCase/JSON/env variable detection, special-character passwords, multi-secret line scanning, UTF-16/UTF-32 decoding, and smart false-positive filtering.
+- **Git History Scanning (`--history`):** Streams unique Git blobs via `git cat-file --batch` across every path where each blob appeared, uncovering secrets and `.env` files committed in past revisions — even after deletion or copying from ignored paths — with `--max-commits` and `--no-ignore`.
+- **Incremental Adoption via Baselines (`--baseline`):** Snapshot legacy findings as secret-free SHA-256 fingerprints derived from raw secret hashes (`--write-baseline`) so CI fails on any newly introduced or rotated secret.
 - **Config Hygiene Across the Whole Repo:**
   - Checks `.env` files at the root **and** in subdirectories (e.g. `backend/.env`) against `.gitignore` (respecting explicit literal paths in `.envguardignore`).
-  - Flags `DEBUG=true` in unignored, staged, or historical `.env` files.
+  - Flags `DEBUG=true` in unignored, staged, or historical `.env` files (including UTF-16 `.env` files).
   - Detects key drift between `.env` and `.env.example` per directory.
-  - Audits `docker-compose.yml` for `privileged: true`, `network_mode: host`, mounted `docker.sock`, and weak/default passwords.
-  - Flags oversized text files (>5MB) with `SCAN-FILE-TOO-LARGE` instead of silently bypassing them.
-- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook (with `.bak` backups on `--force` and warnings for custom hooks or global `core.hooksPath`), `envguard scan --staged` reads both files and `.envguardignore` strictly from the Git index, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** output enforce checks server-side.
+  - Audits `docker-compose.yml` for `privileged: true`, `network_mode: host`, mounted `docker.sock`, and weak/default passwords (including inline YAML maps).
+  - Flags oversized text files (>5MB) with `HIGH` severity `SCAN-FILE-TOO-LARGE` instead of silently bypassing them.
+- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook (verifying/restoring `0755` permissions, `.bak` backups on `--force`, and warnings for custom hooks or global `core.hooksPath`), `envguard scan --staged` reads both files and `.envguardignore` strictly from the Git index, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** output enforce checks server-side.
 
 ## Installation
 
@@ -68,7 +68,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.5.0
+        uses: 20TIET04/envguard@v1.6.0
         with:
           mode: dir # or "history"
           sarif-file: envguard.sarif
@@ -87,7 +87,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.5.0
+    rev: v1.6.0
     hooks:
       - id: envguard
 ```
@@ -101,11 +101,11 @@ envguard scan .
 # Scan only Git staged files (reads files & .envguardignore from Git index only)
 envguard scan --staged
 
-# Scan full Git commit history (or limit with --max-commits)
+# Scan full Git commit history (optionally ignore .envguardignore or limit commits)
 envguard scan --history .
-envguard scan --history --max-commits 100 .
+envguard scan --history --no-ignore --max-commits 100 .
 
-# Create a baseline for an existing repo, then fail only on new findings
+# Create a baseline for an existing repo, then fail only on new or rotated findings
 envguard scan --write-baseline .envguard-baseline.json .
 envguard scan --baseline .envguard-baseline.json .
 
@@ -125,7 +125,7 @@ envguard version
 
 ## Ignoring False Positives
 
-- **Single line (comment-only):** Append `envguard:ignore` inside an actual comment (`#`, `//`, `/* */`, `--`, or `<!-- -->`). Directives inside string literals are ignored.
+- **Single line (language-aware comments only):** Append `envguard:ignore` inside a valid comment for that file type (directives inside string literals, escaped quotes, multiline blocks, or POSIX `--` options are ignored).
 - **Rule-scoped ignore:** Suppress only a specific rule on a line without disabling other checks:
 
 ```text
@@ -145,8 +145,8 @@ fixtures/.env
 
 `envguard` is designed as a fast local pre-push guardrail and CI check — not a single line of defense. Always pair it with server-side protections such as GitHub Secret Scanning / Push Protection.
 
-- **Binary files:** Files containing null bytes (`0x00`) in their first 512 bytes (excluding UTF-16 text) are skipped as binary.
-- **Oversized text files:** Text files larger than 5MB are not scanned line-by-line; instead, they emit a `SCAN-FILE-TOO-LARGE` finding so they cannot bypass review silently.
+- **Binary files:** Files containing multiple null bytes (`0x00`) or predominantly non-printable binary data (excluding UTF-16/UTF-32 text) are skipped as binary.
+- **Oversized text files:** Text files larger than 5MB are not scanned line-by-line; instead, they emit a `HIGH`-severity `SCAN-FILE-TOO-LARGE` finding so they cannot bypass review silently.
 - **Submodules & nested repos:** Git submodules and nested Git repositories are skipped and should be scanned independently.
 - **Hook bypasses:** Local Git hooks can always be bypassed with `git commit --no-verify`, so running the `envguard` GitHub Action in CI is strongly recommended.
 

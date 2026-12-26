@@ -9,113 +9,131 @@ import (
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
 
+type HistoryOptions struct {
+	MaxCommits int
+	NoIgnore   bool
+}
+
 // ScanHistory scans unique file blobs across Git commit history.
 // If maxCommits > 0, scanning is limited to the most recent maxCommits commits.
 func ScanHistory(dir string, maxCommits int) ([]Finding, error) {
+	return ScanHistoryWithOptions(dir, HistoryOptions{MaxCommits: maxCommits})
+}
+
+func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) {
 	repoRoot, err := gitutil.RepoRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
 
-	blobs, err := gitutil.HistoryBlobs(repoRoot, maxCommits)
+	blobs, err := gitutil.HistoryBlobs(repoRoot, opts.MaxCommits)
 	if err != nil {
 		return nil, err
 	}
 
-	matcher := LoadIgnoreMatcher(repoRoot)
+	matcher := &IgnoreMatcher{}
+	if !opts.NoIgnore {
+		matcher = LoadIgnoreMatcher(repoRoot)
+	}
 	rules := DefaultRules()
 
-	var filtered []gitutil.HistoryBlob
-	blobBySHA := make(map[string]gitutil.HistoryBlob, len(blobs))
+	activePathsBySHA := make(map[string][]gitutil.HistoryPath, len(blobs))
 	shas := make([]string, 0, len(blobs))
-
-	for _, b := range blobs {
-		if matcher.Match(b.Path) {
-			continue
-		}
-		filtered = append(filtered, b)
-		blobBySHA[b.BlobSHA] = b
-		shas = append(shas, b.BlobSHA)
-	}
 
 	var findings []Finding
 	var scanErrs []error
 
-	for _, b := range filtered {
-		if IsSensitiveEnvFile(b.Path) {
-			findings = append(findings, Finding{
-				File:        b.Path,
-				Line:        0,
-				RuleID:      "HYGIENE-HISTORY-ENV-FILE",
-				Description: "Sensitive environment file found in Git commit history",
-				Match:       b.Path,
-				Severity:    SeverityCritical,
-				FixHint:     "Rotate all credentials in this file and scrub it from Git history using git-filter-repo.",
-				Commit:      b.Commit,
-			})
+	for _, b := range blobs {
+		var active []gitutil.HistoryPath
+		for _, hp := range b.Paths {
+			if !opts.NoIgnore && matcher.Match(hp.Path) {
+				continue
+			}
+			active = append(active, hp)
+			if IsSensitiveEnvFile(hp.Path) {
+				findings = append(findings, Finding{
+					File:        hp.Path,
+					Line:        0,
+					RuleID:      "HYGIENE-HISTORY-ENV-FILE",
+					Description: "Sensitive environment file found in Git commit history",
+					Match:       hp.Path,
+					Severity:    SeverityCritical,
+					FixHint:     "Rotate all credentials in this file and scrub it from Git history using git-filter-repo.",
+					Commit:      hp.Commit,
+				})
+			}
 		}
+		if len(active) == 0 {
+			continue
+		}
+		activePathsBySHA[b.BlobSHA] = active
+		shas = append(shas, b.BlobSHA)
 	}
 
 	batchErr := gitutil.ReadBlobsBatch(repoRoot, shas, func(sha string, size int64, r io.Reader) error {
-		meta := blobBySHA[sha]
-		if size == 0 {
+		paths := activePathsBySHA[sha]
+		if size == 0 || len(paths) == 0 {
 			return nil
 		}
 
 		if size > maxFileSizeBytes {
-			sample := make([]byte, 512)
+			sample := make([]byte, 4096)
 			n, err := io.ReadFull(r, sample)
 			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("failed to inspect history blob %s (%s): %w", meta.Path, meta.Commit, err)
+				return fmt.Errorf("failed to inspect history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 			}
 			if _, isBin := prepareTextContent(sample[:n]); isBin {
 				return nil
 			}
-			warnf("skipping history file %s@%s (%d bytes exceeds %d byte limit)", meta.Path, shortCommit(meta.Commit), size, maxFileSizeBytes)
-			f := oversizedFileFinding(meta.Path, size)
-			f.Commit = meta.Commit
-			findings = append(findings, f)
+			for _, hp := range paths {
+				warnf("skipping history file %s@%s (%d bytes exceeds %d byte limit)", hp.Path, shortCommit(hp.Commit), size, maxFileSizeBytes)
+				f := oversizedFileFinding(hp.Path, size)
+				f.Commit = hp.Commit
+				findings = append(findings, f)
+			}
 			return nil
 		}
 
 		content, err := io.ReadAll(r)
 		if err != nil {
-			return fmt.Errorf("failed to read history blob %s (%s): %w", meta.Path, meta.Commit, err)
+			return fmt.Errorf("failed to read history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 		}
 		text, isBin := prepareTextContent(content)
 		if isBin {
 			return nil
 		}
 
-		var blobFindings []Finding
 		var blobErrs []error
+		for _, hp := range paths {
+			var pathFindings []Finding
 
-		if IsSensitiveEnvFile(meta.Path) {
-			envFindings, envErr := checkUnsafeEnvFlagsReader(bytes.NewReader(text), meta.Path)
-			blobFindings = append(blobFindings, envFindings...)
-			if envErr != nil {
-				blobErrs = append(blobErrs, envErr)
+			if IsSensitiveEnvFile(hp.Path) {
+				envFindings, envErr := checkUnsafeEnvFlagsReader(bytes.NewReader(text), hp.Path)
+				pathFindings = append(pathFindings, envFindings...)
+				if envErr != nil {
+					blobErrs = append(blobErrs, envErr)
+				}
 			}
-		}
 
-		if IsDockerComposeFile(meta.Path) {
-			dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), meta.Path)
-			blobFindings = append(blobFindings, dcFindings...)
-			if dcErr != nil {
-				blobErrs = append(blobErrs, dcErr)
+			if IsDockerComposeFile(hp.Path) {
+				dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), hp.Path)
+				pathFindings = append(pathFindings, dcFindings...)
+				if dcErr != nil {
+					blobErrs = append(blobErrs, dcErr)
+				}
 			}
-		}
 
-		fileFindings, fErr := scanReader(bytes.NewReader(text), meta.Path, rules)
-		blobFindings = append(blobFindings, fileFindings...)
-		if fErr != nil {
-			blobErrs = append(blobErrs, fErr)
-		}
+			fileFindings, fErr := scanReader(bytes.NewReader(text), hp.Path, rules)
+			pathFindings = append(pathFindings, fileFindings...)
+			if fErr != nil {
+				blobErrs = append(blobErrs, fErr)
+			}
 
-		for i := range blobFindings {
-			blobFindings[i].Commit = meta.Commit
+			for i := range pathFindings {
+				pathFindings[i].Commit = hp.Commit
+			}
+			findings = append(findings, pathFindings...)
 		}
-		findings = append(findings, blobFindings...)
 		return errors.Join(blobErrs...)
 	})
 	if batchErr != nil {

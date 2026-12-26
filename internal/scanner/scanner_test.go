@@ -30,7 +30,7 @@ func TestRulesAndRedaction(t *testing.T) {
 	if findings[1].RuleID != "ANTHROPIC-API-KEY" {
 		t.Errorf("expected ANTHROPIC-API-KEY, got %s", findings[1].RuleID)
 	}
-	if findings[2].RuleID != "DATABASE-URL-SECRET" || findings[2].Match != "postgres://****:****@db.example.com:5432" {
+	if findings[2].RuleID != "DATABASE-URL-SECRET" || findings[2].Match != "postgres://****:****@db.example.com:5432/prod" {
 		t.Errorf("unexpected DB finding: %+v", findings[2])
 	}
 }

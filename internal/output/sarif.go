@@ -3,8 +3,10 @@ package output
 import (
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/20TIET04/envguard/internal/scanner"
 )
@@ -32,9 +34,9 @@ type sarifDriver struct {
 }
 
 type sarifRule struct {
-	ID               string       `json:"id"`
-	ShortDescription sarifMessage `json:"shortDescription"`
-	Help             sarifMessage `json:"help,omitempty"`
+	ID               string        `json:"id"`
+	ShortDescription sarifMessage  `json:"shortDescription"`
+	Help             *sarifMessage `json:"help,omitempty"`
 }
 
 type sarifResult struct {
@@ -76,6 +78,15 @@ func severityToSARIFLevel(s scanner.Severity) string {
 	}
 }
 
+func encodeSARIFURI(p string) string {
+	slash := filepath.ToSlash(p)
+	parts := strings.Split(slash, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
 func PrintSARIF(findings []scanner.Finding, version string) error {
 	return WriteSARIF(os.Stdout, findings, version)
 }
@@ -93,7 +104,7 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 				ShortDescription: sarifMessage{Text: f.Description},
 			}
 			if f.FixHint != "" {
-				rule.Help = sarifMessage{Text: f.FixHint}
+				rule.Help = &sarifMessage{Text: f.FixHint}
 			}
 			rules = append(rules, rule)
 		}
@@ -112,7 +123,7 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 
 		loc := sarifPhysicalLocation{
 			ArtifactLocation: sarifArtifactLocation{
-				URI: filepath.ToSlash(f.File),
+				URI: encodeSARIFURI(f.File),
 			},
 		}
 		if f.Line > 0 {

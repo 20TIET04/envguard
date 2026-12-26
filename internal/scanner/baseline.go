@@ -10,7 +10,7 @@ import (
 	"sort"
 )
 
-const baselineSchemaVersion = 1
+const baselineSchemaVersion = 2
 
 // BaselineEntry stores an auditable, secret-free fingerprint of a known finding.
 type BaselineEntry struct {
@@ -27,15 +27,20 @@ type Baseline struct {
 	Entries []BaselineEntry `json:"entries"`
 }
 
-// FindingFingerprint computes a stable, line-number-independent SHA-256 fingerprint
-// using only non-secret / redacted metadata.
+// FindingFingerprint computes a stable, line-number-independent SHA-256 fingerprint.
+// When an internal hash of the raw secret is present, it is used instead of the
+// redacted Match so rotating/replacing a secret always produces a distinct fingerprint.
 func FindingFingerprint(f Finding) string {
+	material := f.secretHash
+	if material == "" {
+		material = f.Match
+	}
 	h := sha256.New()
 	h.Write([]byte(f.RuleID))
 	h.Write([]byte{0})
 	h.Write([]byte(filepath.ToSlash(f.File)))
 	h.Write([]byte{0})
-	h.Write([]byte(f.Match))
+	h.Write([]byte(material))
 	h.Write([]byte{0})
 	h.Write([]byte(f.Commit))
 	return hex.EncodeToString(h.Sum(nil))
@@ -93,7 +98,7 @@ func LoadBaseline(path string) (Baseline, error) {
 		return Baseline{}, fmt.Errorf("failed to parse baseline %s: %w", path, err)
 	}
 	if b.Version != baselineSchemaVersion {
-		return Baseline{}, fmt.Errorf("unsupported baseline version %d in %s", b.Version, path)
+		return Baseline{}, fmt.Errorf("unsupported baseline version %d in %s (regenerate with --write-baseline)", b.Version, path)
 	}
 	return b, nil
 }

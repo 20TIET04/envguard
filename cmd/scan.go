@@ -13,6 +13,7 @@ var (
 	stagedOnly    bool
 	scanHistory   bool
 	maxCommits    int
+	noIgnore      bool
 	jsonOutput    bool
 	sarifOutput   bool
 	failOn        string
@@ -68,14 +69,21 @@ var scanCmd = &cobra.Command{
 		var findings []scanner.Finding
 		switch {
 		case scanHistory:
-			findings, err = scanner.ScanHistory(target, maxCommits)
+			findings, err = scanner.ScanHistoryWithOptions(target, scanner.HistoryOptions{
+				MaxCommits: maxCommits,
+				NoIgnore:   noIgnore,
+			})
 		case stagedOnly:
-			findings, err = scanner.ScanStaged(target)
+			findings, err = scanner.ScanStagedWithOptions(target, scanner.ScanOptions{
+				NoIgnore: noIgnore,
+			})
 		default:
-			findings, err = scanner.ScanDir(target)
+			findings, err = scanner.ScanDirWithOptions(target, scanner.ScanOptions{
+				NoIgnore: noIgnore,
+			})
 		}
 		if err != nil {
-			if len(findings) > 0 {
+			if jsonOutput || sarifOutput || len(findings) > 0 {
 				_ = renderFindings(findings)
 			}
 			return fmt.Errorf("scan failed: %w", err)
@@ -115,6 +123,7 @@ func init() {
 	scanCmd.Flags().BoolVar(&stagedOnly, "staged", false, "Scan only git staged files (useful for pre-commit hooks)")
 	scanCmd.Flags().BoolVar(&scanHistory, "history", false, "Scan Git commit history for leaked secrets and .env files")
 	scanCmd.Flags().IntVar(&maxCommits, "max-commits", 0, "Maximum number of commits to inspect with --history (0 = all)")
+	scanCmd.Flags().BoolVar(&noIgnore, "no-ignore", false, "Do not apply .envguardignore rules during the scan")
 	scanCmd.Flags().BoolVar(&jsonOutput, "json", false, "Output findings in JSON format for CI/CD pipelines")
 	scanCmd.Flags().BoolVar(&sarifOutput, "sarif", false, "Output findings in SARIF 2.1.0 format for GitHub Code Scanning")
 	scanCmd.Flags().StringVar(&failOn, "fail-on", "medium", "Minimum severity to fail with exit code 1 (medium, high, critical)")

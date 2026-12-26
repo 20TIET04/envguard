@@ -83,32 +83,29 @@ func TestScanDirRootNamedBuildNotSkipped(t *testing.T) {
 }
 
 func TestLongLinePreservesFindingsAndReturnsError(t *testing.T) {
-	content := "AWS_KEY=" + testAWSKey() + "\n" + strings.Repeat("a", 600*1024) + "\n"
-
+	content := "AWS_KEY=" + testAWSKey() + "\n" + strings.Repeat("a", 600*1024) + "\nAFTER_KEY=" + testAWSKey() + "\n"
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "long.txt"), []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
 	findings, err := ScanDir(dir)
-	if err == nil {
-		t.Fatal("ScanDir: expected error for line exceeding 512KB")
+	if err != nil {
+		t.Fatalf("ScanDir failed on >512KB line: %v", err)
 	}
-	if !hasRule(findings, "AWS-ACCESS-KEY") {
-		t.Fatalf("ScanDir: expected earlier findings to be preserved, got %+v", findings)
+	if len(findings) != 2 {
+		t.Fatalf("ScanDir: expected 2 findings before and after long line, got %+v", findings)
 	}
-
 	repo := initScannerRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, "long.txt"), []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
 	runGitScanner(t, repo, "add", "long.txt")
-
 	stagedFindings, err := ScanStaged(repo)
-	if err == nil {
-		t.Fatal("ScanStaged: expected error for line exceeding 512KB")
+	if err != nil {
+		t.Fatalf("ScanStaged failed on >512KB line: %v", err)
 	}
-	if !hasRule(stagedFindings, "AWS-ACCESS-KEY") {
-		t.Fatalf("ScanStaged: expected earlier findings to be preserved, got %+v", stagedFindings)
+	if len(stagedFindings) != 2 {
+		t.Fatalf("ScanStaged: expected 2 findings before and after long line, got %+v", stagedFindings)
 	}
 }
 

@@ -51,13 +51,20 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 		}
 
 		if !force && isEnvguardHookInstalled(string(existing)) {
+			if info.Mode().Perm()&0111 == 0 {
+				if err := os.Chmod(hookPath, 0755); err != nil {
+					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
+				}
+				fmt.Fprintf(out, "\033[33m! envguard pre-commit hook at %s was not executable; restored permissions (0755)\033[0m\n", hookPath)
+				return nil
+			}
 			fmt.Fprintf(out, "\033[32m✓ envguard pre-commit hook is already installed at %s\033[0m\n", hookPath)
 			return nil
 		}
 
 		if !force {
 			if strings.Contains(string(existing), "envguard") {
-				return fmt.Errorf("a custom pre-commit hook referencing envguard already exists at %s; verify it enforces non-zero exits or use --force to replace it", hookPath)
+				return fmt.Errorf("a custom pre-commit hook referencing envguard already exists at %s; verify it is executable and enforces non-zero exits or use --force to replace it", hookPath)
 			}
 			return fmt.Errorf("a pre-commit hook already exists at %s (use --force to overwrite)", hookPath)
 		}

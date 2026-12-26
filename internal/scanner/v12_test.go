@@ -60,7 +60,11 @@ func TestIgnoreDirectiveCannotBeBypassedInStrings(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			findings, err := scanReader(strings.NewReader(tc.line+"\n"), "bypass.go", rules)
+			fname := "bypass.go"
+			if strings.Contains(tc.name, "hash") {
+				fname = "bypass.env"
+			}
+			findings, err := scanReader(strings.NewReader(tc.line+"\n"), fname, rules)
 			if err != nil {
 				t.Fatalf("scanReader returned error: %v", err)
 			}

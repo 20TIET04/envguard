@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   mode:
-    description: "Scan mode: dir, history, or staged"
+    description: "Scan mode: dir or history (staged only scans files already staged in the Git index by a prior step)"
     required: false
     default: "dir"
   fail-on:
@@ -25,6 +25,10 @@ inputs:
     description: "Maximum commits to scan when mode is history (0 = all)"
     required: false
     default: "0"
+  no-ignore:
+    description: "Ignore .envguardignore rules during the scan (true or false)"
+    required: false
+    default: "false"
   sarif-file:
     description: "Optional file path to write SARIF 2.1.0 output"
     required: false
@@ -59,6 +63,7 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_MAX_COMMITS: ${{ inputs.max-commits }}
+        INPUT_NO_IGNORE: ${{ inputs.no-ignore }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         ARGS=("scan" "--fail-on" "$INPUT_FAIL_ON")
@@ -78,6 +83,10 @@ runs:
             exit 2
             ;;
         esac
+
+        if [ "$INPUT_NO_IGNORE" = "true" ]; then
+          ARGS+=("--no-ignore")
+        fi
 
         if [ -n "$INPUT_BASELINE" ]; then
           ARGS+=("--baseline" "$INPUT_BASELINE")
