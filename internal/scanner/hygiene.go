@@ -128,7 +128,12 @@ func IsDockerComposeFile(relPath string) bool {
 	if base == "docker-compose.yml" || base == "docker-compose.yaml" || base == "compose.yml" || base == "compose.yaml" {
 		return true
 	}
-	return strings.HasPrefix(base, "docker-compose.") && (strings.HasSuffix(base, ".yml") || strings.HasSuffix(base, ".yaml"))
+	if !strings.HasSuffix(base, ".yml") && !strings.HasSuffix(base, ".yaml") {
+		return false
+	}
+	// Compose v1 (docker-compose.*.yml) and Compose v2 (compose.*.yml) overrides,
+	// e.g. docker-compose.prod.yml, compose.prod.yml, compose.override.yaml.
+	return strings.HasPrefix(base, "docker-compose.") || strings.HasPrefix(base, "compose.")
 }
 
 func CheckDockerComposeFile(fullPath, displayPath string) ([]Finding, error) {

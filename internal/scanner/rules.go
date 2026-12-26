@@ -253,27 +253,25 @@ func isLikelyPlaceholder(val string) bool {
 	return false
 }
 
+// templateReferencePatterns describe explicit, balanced template/variable
+// references. A value is only treated as a template when it matches one of
+// these patterns in its ENTIRETY; values that merely contain "{{", "${" or
+// "}}" somewhere (e.g. real passwords like "Pass{{123!") are not templates.
+var templateReferencePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]*\}$`),  // ${VAR} (no ':' so ${VAR:-HardcodedPass} is still flagged)
+	regexp.MustCompile(`^\{\{\s*[A-Za-z0-9_.-]+\s*\}\}$`),   // {{ var }}, {{.Values.db.pass}}
+	regexp.MustCompile(`^\$\{\{\s*[A-Za-z0-9_.-]+\s*\}\}$`), // ${{ secrets.DB_PASS }} (GitHub Actions)
+	regexp.MustCompile(`^\$[A-Za-z_][A-Za-z0-9_]*$`),        // $VAR
+	regexp.MustCompile(`^<[A-Za-z_][A-Za-z0-9_.-]*>$`),      // <password>
+}
+
 func isTemplateReference(val string) bool {
 	v := strings.TrimSpace(val)
 	if v == "" {
 		return false
 	}
-	if strings.Contains(v, "${") || strings.Contains(v, "{{") || strings.Contains(v, "}}") {
-		return true
-	}
-	if strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">") {
-		return true
-	}
-	if strings.HasPrefix(v, "$") && len(v) > 1 {
-		rest := v[1:]
-		allIdent := true
-		for _, r := range rest {
-			if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_') {
-				allIdent = false
-				break
-			}
-		}
-		if allIdent {
+	for _, p := range templateReferencePatterns {
+		if p.MatchString(v) {
 			return true
 		}
 	}
@@ -356,11 +354,13 @@ func isLikelyCodeIdentifier(val string) bool {
 		}
 	}
 
-	// Reject dotted i18n keys / object paths like auth.errors.invalid_password or config.db.password.
+	// Reject dotted i18n keys / object paths like auth.errors.invalid_password or config.db.password,
+	// unless one of the segments looks like random key material (e.g. "v1.<random>", "tok_<rand>.<rand>").
 	if strings.Contains(val, ".") && !strings.HasPrefix(val, "eyJ") && !strings.HasPrefix(val, "SG.") {
 		parts := strings.Split(val, ".")
 		if len(parts) >= 2 {
 			allWordParts := true
+			hasRandomPart := false
 			for _, p := range parts {
 				if len(p) == 0 || !unicode.IsLetter(rune(p[0])) {
 					allWordParts = false
@@ -375,11 +375,20 @@ func isLikelyCodeIdentifier(val string) bool {
 				if !allWordParts {
 					break
 				}
+				if hasRandomSegment(p) {
+					hasRandomPart = true
+				}
 			}
-			if allWordParts {
+			if allWordParts && !hasRandomPart {
 				return true
 			}
 		}
+	}
+
+	// Reject PascalCase identifiers made of 3+ dictionary-like words with an optional
+	// numeric / version suffix (e.g. GraphQL "...InputV2", i18n "...Message2026").
+	if isPascalCaseWordsIdentifier(val) {
+		return true
 	}
 
 	// Reject purely alphabetic CamelCase/PascalCase identifiers (e.g., GraphQL types).
@@ -403,6 +412,155 @@ func isLikelyCodeIdentifier(val string) bool {
 	return false
 }
 
+// pascalWordsPattern captures a run of PascalCase words followed by an optional
+// numeric or version suffix such as "2", "99", "2026", "V2", "v1.2" or "_v3".
+var (
+	pascalWordsPattern = regexp.MustCompile(`^((?:[A-Z][a-z]+)+)(?:[_-]?[Vv]?[0-9]+(?:[._][0-9]+)*)?$`)
+	camelWordsPattern  = regexp.MustCompile(`^[a-z]{2,}((?:[A-Z][a-z]+)+)(?:[_-]?[Vv]?[0-9]+(?:[._][0-9]+)*)?$`)
+)
+
+// isPascalCaseWordsIdentifier reports whether val is a PascalCase identifier
+// containing at least three alphabetic words of 3+ letters ([A-Z][a-z]{2,}),
+// optionally followed by a numeric/version suffix. To avoid swallowing random
+// mixed-case passwords, most words must be >= 3 letters and contain a vowel,
+// and overall entropy must stay below the random-secret band.
+func isPascalCaseWordsIdentifier(val string) bool {
+	m := pascalWordsPattern.FindStringSubmatch(val)
+	if m == nil {
+		return false
+	}
+	words := splitPascalWords(m[1])
+	longWords, vowelWords := 0, 0
+	for _, w := range words {
+		if len(w) >= 3 {
+			longWords++
+		}
+		if strings.ContainsAny(strings.ToLower(w), "aeiouy") {
+			vowelWords++
+		}
+	}
+	return longWords >= 3 && longWords*3 >= len(words)*2 && vowelWords*3 >= len(words)*2 && ShannonEntropy(val) < 4.5
+}
+
+func isCamelCaseWordsIdentifier(val string) bool {
+	m := camelWordsPattern.FindStringSubmatch(val)
+	if m == nil {
+		return false
+	}
+	words := splitPascalWords(m[1])
+	vowelWords := 0
+	for _, w := range words {
+		if strings.ContainsAny(strings.ToLower(w), "aeiouy") {
+			vowelWords++
+		}
+	}
+	return vowelWords*3 >= len(words)*2 && ShannonEntropy(val) < 4.5
+}
+
+func splitPascalWords(s string) []string {
+	var words []string
+	start := 0
+	for i := 1; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			words = append(words, s[start:i])
+			start = i
+		}
+	}
+	if start < len(s) {
+		words = append(words, s[start:])
+	}
+	return words
+}
+
+// hasRandomSegment checks a dotted-key segment and its '_'/'-'-separated
+// subsegments (so prefixed tokens like "tok_<rand>" are not diluted by "tok").
+func hasRandomSegment(seg string) bool {
+	if looksLikeRandomToken(seg) {
+		return true
+	}
+	if strings.ContainsAny(seg, "_-") {
+		for _, sub := range strings.FieldsFunc(seg, func(r rune) bool { return r == '_' || r == '-' }) {
+			if looksLikeRandomToken(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// looksLikeRandomToken reports whether s is high-entropy and randomly
+// interleaves character classes (uppercase, lowercase, digits), as opposed to
+// word-like identifiers (camelCase, snake_case, kebab-case) whose classes
+// change only at word boundaries.
+func looksLikeRandomToken(s string) bool {
+	if isPascalCaseWordsIdentifier(s) || isCamelCaseWordsIdentifier(s) {
+		return false
+	}
+	var upper, lower, digit, alnum, transitions int
+	prev := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		cls := 0
+		switch {
+		case c >= 'A' && c <= 'Z':
+			cls = 1
+			upper++
+		case c >= 'a' && c <= 'z':
+			cls = 2
+			lower++
+		case c >= '0' && c <= '9':
+			cls = 3
+			digit++
+		}
+		if cls == 0 {
+			prev = 0
+			continue
+		}
+		alnum++
+		if prev != 0 && prev != cls {
+			transitions++
+		}
+		prev = cls
+	}
+	if alnum < 8 {
+		return false
+	}
+	classes := 0
+	for _, n := range []int{upper, lower, digit} {
+		if n > 0 {
+			classes++
+		}
+	}
+	if classes < 2 {
+		return false
+	}
+	// Random base62 strings switch class on ~60% of adjacent pairs; word-like
+	// identifiers rarely exceed ~15%.
+	return transitions*10 >= alnum*3 && ShannonEntropy(s) >= 3.0
+}
+
+// isSlugLikeIdentifier reports whether s (split on '-' / '_') is made only of
+// lowercase dictionary-style segments such as CSS class names or deployment
+// slugs ("user-profile-avatar-v2", "app-v2-prod-us-east-1"). Such strings lack
+// the random interleaving of uppercase letters and digits found in API keys.
+func isSlugLikeIdentifier(s string) bool {
+	segments := strings.FieldsFunc(s, func(r rune) bool { return r == '-' || r == '_' })
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		if !slugSegmentPattern.MatchString(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// slugSegmentPattern matches a single lowercase slug segment: a plain word
+// ("profile"), a short number ("1", "2026"), or a word with a short numeric
+// suffix/prefix ("v2", "h1", "x86", "3d").
+var slugSegmentPattern = regexp.MustCompile(`^(?:[a-z]+|[0-9]{1,4}|[a-z]+[0-9]{1,3}|[0-9]{1,3}[a-z]+)$`)
+
 func isValidOpenAIKey(line string, startIdx int, secret string) bool {
 	if strings.HasPrefix(secret, "sk-ant-") {
 		return false
@@ -414,17 +572,25 @@ func isValidOpenAIKey(line string, startIdx int, secret string) bool {
 		}
 	}
 
-	body := strings.TrimPrefix(secret, "sk-proj-")
-	if body == secret {
-		body = strings.TrimPrefix(secret, "sk-svcacct-")
+	scoped := false
+	body := secret
+	for _, prefix := range []string{"sk-proj-", "sk-svcacct-"} {
+		if strings.HasPrefix(secret, prefix) {
+			body = strings.TrimPrefix(secret, prefix)
+			scoped = true
+			break
+		}
 	}
-	if body == secret {
+	if !scoped {
 		body = strings.TrimPrefix(secret, "sk-")
 	}
 	if !hasDigitOrUpper(body) {
 		return false
 	}
-	if strings.Count(body, "-") >= 4 {
+	// Project/service-account keys legitimately contain many '-' / '_'
+	// characters (base64url alphabet), so the dash heuristic only applies to
+	// legacy "sk-" values, and only when they look like a lowercase slug.
+	if !scoped && strings.Count(body, "-") >= 4 && isSlugLikeIdentifier(body) {
 		return false
 	}
 	return ShannonEntropy(body) >= 3.8
@@ -456,6 +622,28 @@ func isValidAuthHeaderSecret(secret string) bool {
 	return ShannonEntropy(tok) >= 3.0
 }
 
+// userInfoPasswordSeparator returns the index of the ':' separating user and
+// password in a URL userinfo section, ignoring colons nested inside template
+// braces of the username (e.g. "${DB_USER:-app}:${DB_PASS}").
+func userInfoPasswordSeparator(userInfo string) int {
+	depth := 0
+	for i := 0; i < len(userInfo); i++ {
+		switch userInfo[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return strings.IndexByte(userInfo, ':')
+}
+
 func isTemplateDatabaseURL(u string) bool {
 	idx := strings.Index(u, "://")
 	if idx == -1 {
@@ -467,7 +655,7 @@ func isTemplateDatabaseURL(u string) bool {
 		return false
 	}
 	userInfo := rest[:atIdx]
-	colonIdx := strings.IndexByte(userInfo, ':')
+	colonIdx := userInfoPasswordSeparator(userInfo)
 	if colonIdx == -1 {
 		return false
 	}
@@ -475,8 +663,34 @@ func isTemplateDatabaseURL(u string) bool {
 	if pass == "" {
 		return true
 	}
+	// Only an explicit, balanced template that spans the WHOLE password is
+	// excluded; passwords merely containing "{{", "${" or "}}" are real.
 	if isTemplateReference(pass) || isLikelyPlaceholder(pass) {
 		return true
+	}
+	return false
+}
+
+func hasHighEntropyHexSegment(val string) bool {
+	if !strings.ContainsAny(val, "._-") {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(val, func(r rune) bool { return r == '.' || r == '_' || r == '-' }) {
+		if len(seg) < 24 || !isHexString(seg) {
+			continue
+		}
+		hasDigit, hasHexLetter := false, false
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c >= '0' && c <= '9' {
+				hasDigit = true
+			} else {
+				hasHexLetter = true
+			}
+		}
+		if hasDigit && hasHexLetter && ShannonEntropy(seg) >= 3.2 {
+			return true
+		}
 	}
 	return false
 }
@@ -501,6 +715,8 @@ func DetectHighEntropySecrets(line string) []string {
 
 		if isHexString(val) {
 			isSecret = len(val) >= 24 && entropy >= 3.2
+		} else if hasHighEntropyHexSegment(val) {
+			isSecret = true
 		} else if len(val) < 20 {
 			isSecret = classes >= 3 && (hasSpecial || entropy >= 3.8) && entropy >= 3.6
 		} else if hasSpecial && classes >= 3 {

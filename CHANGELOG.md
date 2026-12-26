@@ -2,6 +2,27 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.1] - 2026-12-26
+
+### Regression Fixes
+- **OpenAI Scoped Keys with 4+ Dashes:** Removed the hyphen-count cap from `sk-proj-` and `sk-svcacct-` keys, and restricted the legacy `sk-` hyphen exclusion strictly to lowercase CSS/slug-like identifiers lacking random uppercase/digit mixing.
+- **Database URL & Template Exclusion:** Tightened `isTemplateReference` / `isTemplateDatabaseURL` so values are excluded only when the **entire** password matches an explicit, balanced template syntax (`${VAR}`, `{{ var }}`, `${{ secrets.X }}`, `$VAR`, `<placeholder>`), preventing real passwords containing `{{`, `${`, or `}}` from being dropped.
+
+### Detection Accuracy
+- **PascalCase Identifiers with Numeric/Version Suffixes:** Excluded multi-word PascalCase identifiers (3+ words with an optional numeric/version suffix such as `...InputV2`, `...Message2026`, `...99`) in `isLikelyCodeIdentifier` without suppressing random mixed-case passwords.
+- **Dotted High-Entropy Tokens:** Refined the dotted i18n-key filter so tokens containing a high-entropy random segment (such as `v1.<random>` or `tok_<rand>.<rand>`) are still detected.
+- **Docker Compose v2 Overrides:** Extended `IsDockerComposeFile` to recognize `compose.*.yml` and `compose.*.yaml` (e.g. `compose.prod.yml`).
+
+### Security Hardening
+- **`envguard:ignore` Smuggling Defenses:**
+  - Handled single-line triple-quoted strings (`"""..."""` and `'''...'''`) so inline `#`/`//` inside them are never parsed as comments.
+  - Enabled triple-quote tracking for Java Text Blocks (`.java`).
+  - Added shell and Dockerfile heredoc tracking (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`) to disable inline ignore directives inside heredoc bodies.
+  - Added YAML multi-line double- and single-quoted scalar tracking.
+  - Restricted `Dockerfile.*`, `Containerfile.*`, and `*.env` to `#` comments only, and disallowed `//` ignore comments in `.txt` files.
+- **Multi-NUL Smuggling & Binary Signatures:** Upgraded `isBinaryBytes` to check known binary magic signatures and invalid-character ratios instead of immediately skipping readable UTF-8 files containing two `0x00` bytes (isolated NUL bytes are replaced with spaces before scanning).
+- **Non-Latin BOM-less UTF-16LE/BE:** Enhanced `detectBOMlessUTF16` to detect BOM-less UTF-16LE/BE even when NUL bytes are scarce (e.g. >85% Arabic or Cyrillic in the first 1024 bytes) using UTF-8 readability exclusion, high-byte lane concentration, and UTF-16 text validation.
+
 ## [v1.6.0] - 2026-12-26
 
 ### Security Hardening & Bypass Fixes

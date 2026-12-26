@@ -68,7 +68,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.6.0
+        uses: 20TIET04/envguard@v1.6.1
         with:
           mode: dir # or "history"
           sarif-file: envguard.sarif
@@ -87,7 +87,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.6.0
+    rev: v1.6.1
     hooks:
       - id: envguard
 ```
