@@ -82,12 +82,34 @@ func CheckConfigHygiene(root string) ([]Finding, error) {
 }
 
 func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
+	cleanRoot := filepath.Clean(root)
+	rootInfo, err := os.Lstat(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat %s: %w", root, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("security error: refusing to scan symlink root %s", root)
+	}
+	if !rootInfo.IsDir() {
+		if !rootInfo.Mode().IsRegular() {
+			return nil, nil
+		}
+		displayName := filepath.Base(cleanRoot)
+		if IsSensitiveEnvFile(displayName) {
+			if matcher != nil && matcher.Match(displayName) {
+				return nil, nil
+			}
+			return checkUnsafeEnvFlagsWithOptions(cleanRoot, displayName, opts)
+		}
+		return nil, nil
+	}
+
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
-	isRepo := gitutil.IsGitRepo(root)
+	isRepo := gitutil.IsGitRepo(cleanRoot)
 
-	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -95,7 +117,7 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 			return nil
 		}
 		if d.IsDir() {
-			if p != root {
+			if p != cleanRoot {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
@@ -109,7 +131,7 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 			return nil
 		}
 
-		rel, err := filepath.Rel(root, p)
+		rel, err := filepath.Rel(cleanRoot, p)
 		if err != nil {
 			rel = p
 		}
@@ -131,16 +153,35 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 	sort.Strings(envRelPaths)
 
 	ignoredMap := map[string]bool{}
+	ignoredNoIndexMap := map[string]bool{}
+	trackedMap := map[string]bool{}
 	if isRepo {
 		var ignErr error
-		ignoredMap, ignErr = gitutil.IgnoredFiles(root, envRelPaths)
+		ignoredMap, ignErr = gitutil.IgnoredFiles(cleanRoot, envRelPaths)
 		if ignErr != nil {
 			errs = append(errs, ignErr)
+		}
+
+		var unignored []string
+		for _, rel := range envRelPaths {
+			if !ignoredMap[rel] {
+				unignored = append(unignored, rel)
+			}
+		}
+		if len(unignored) > 0 {
+			if tm, tErr := gitutil.TrackedFiles(cleanRoot, unignored); tErr != nil {
+				errs = append(errs, tErr)
+			} else {
+				trackedMap = tm
+			}
+			if nm, nErr := gitutil.IgnoredFilesNoIndex(cleanRoot, unignored); nErr == nil {
+				ignoredNoIndexMap = nm
+			}
 		}
 	}
 
 	for _, rel := range envRelPaths {
-		fullEnvPath := filepath.Join(root, filepath.FromSlash(rel))
+		fullEnvPath := filepath.Join(cleanRoot, filepath.FromSlash(rel))
 		ok, lstatErr := isRegularNonSymlink(fullEnvPath)
 		if lstatErr != nil || !ok {
 			continue
@@ -150,18 +191,29 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 		if isRepo {
 			ignored = ignoredMap[rel]
 		} else {
-			ignored = isEnvIgnoredInHierarchy(root, rel)
+			ignored = isEnvIgnoredInHierarchy(cleanRoot, rel)
 		}
 
 		if !ignored {
+			desc := fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel)
+			fixHint := fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel)
+			if isRepo && trackedMap[rel] {
+				if ignoredNoIndexMap[rel] {
+					desc = fmt.Sprintf("%s is listed in .gitignore but is still tracked by Git", rel)
+					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' (it is already matched by .gitignore).", rel)
+				} else {
+					desc = fmt.Sprintf("%s is tracked by Git and not listed in .gitignore", rel)
+					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and add '%s' to your .gitignore file.", rel, rel)
+				}
+			}
 			findings = append(findings, Finding{
 				File:        ".gitignore",
 				Line:        0,
 				RuleID:      "HYGIENE-ENV-NOT-IGNORED",
-				Description: fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel),
+				Description: desc,
 				Match:       rel,
 				Severity:    SeverityHigh,
-				FixHint:     fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel),
+				FixHint:     fixHint,
 			})
 			unsafeFindings, uErr := checkUnsafeEnvFlagsWithOptions(fullEnvPath, rel, opts)
 			findings = append(findings, unsafeFindings...)
@@ -203,19 +255,15 @@ func IsDockerComposeFile(relPath string) bool {
 }
 
 func CheckDockerComposeFile(fullPath, displayPath string) ([]Finding, error) {
-	ok, err := isRegularNonSymlink(fullPath)
+	data, err := readRegularFileLimited(fullPath, maxFileSizeBytes)
 	if err != nil {
+		if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed to open %s: %w", displayPath, err)
 	}
-	if !ok {
-		return nil, nil
-	}
-	data, err := os.ReadFile(fullPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open %s: %w", displayPath, err)
-	}
-	text, isBin := prepareTextContent(data)
-	if isBin {
+	text, skip := prepareTextContentForPath(data, displayPath)
+	if skip {
 		return nil, nil
 	}
 	return CheckDockerComposeReader(bytes.NewReader(text), displayPath)
@@ -286,7 +334,12 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 		findings = append(findings, f)
 	}
 
+	state := newYAMLParseState()
+
 	for _, doc := range docs {
+		if state.budget <= 0 {
+			break
+		}
 		root := doc
 		if root.Kind == yaml.DocumentNode {
 			if len(root.Content) == 0 {
@@ -299,7 +352,7 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 			continue
 		}
 
-		rootEntries := yamlMappingEntries(root, nil)
+		rootEntries := yamlMappingEntries(root, state, 0)
 		var servicesNode *yaml.Node
 		for _, e := range rootEntries {
 			if strings.EqualFold(strings.TrimSpace(e.key.Value), "services") {
@@ -309,10 +362,13 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 		}
 
 		if servicesNode != nil && servicesNode.Kind == yaml.MappingNode {
-			for _, svcEntry := range yamlMappingEntries(servicesNode, nil) {
+			for _, svcEntry := range yamlMappingEntries(servicesNode, state, 0) {
+				if state.budget <= 0 {
+					break
+				}
 				svcNode := resolveYAMLAlias(svcEntry.val)
 				if svcNode != nil && svcNode.Kind == yaml.MappingNode {
-					inspectComposeService(svcNode, lines, displayPath, opts, emit)
+					inspectComposeService(svcNode, lines, displayPath, opts, emit, state)
 				}
 			}
 			continue
@@ -320,6 +376,9 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 
 		// Compose v1 fallback: services declared at top-level mapping.
 		for _, e := range rootEntries {
+			if state.budget <= 0 {
+				break
+			}
 			name := strings.ToLower(strings.TrimSpace(e.key.Value))
 			switch name {
 			case "version", "name", "volumes", "networks", "configs", "secrets":
@@ -330,12 +389,42 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 			}
 			svcNode := resolveYAMLAlias(e.val)
 			if svcNode != nil && svcNode.Kind == yaml.MappingNode {
-				inspectComposeService(svcNode, lines, displayPath, opts, emit)
+				inspectComposeService(svcNode, lines, displayPath, opts, emit, state)
 			}
 		}
 	}
 
 	return findings, nil
+}
+
+const (
+	maxYAMLDepth = 32
+	maxYAMLNodes = 10000
+)
+
+type yamlParseState struct {
+	memo       map[*yaml.Node][]yamlMapEntry
+	inProgress map[*yaml.Node]bool
+	budget     int
+}
+
+func newYAMLParseState() *yamlParseState {
+	return &yamlParseState{
+		memo:       make(map[*yaml.Node][]yamlMapEntry),
+		inProgress: make(map[*yaml.Node]bool),
+		budget:     maxYAMLNodes,
+	}
+}
+
+func (s *yamlParseState) consume() bool {
+	if s == nil {
+		return true
+	}
+	if s.budget <= 0 {
+		return false
+	}
+	s.budget--
+	return true
 }
 
 type yamlMapEntry struct {
@@ -347,27 +436,37 @@ func resolveYAMLAlias(n *yaml.Node) *yaml.Node {
 	for depth := 0; n != nil && n.Kind == yaml.AliasNode && n.Alias != nil && depth < 16; depth++ {
 		n = n.Alias
 	}
+	if n != nil && n.Kind == yaml.AliasNode {
+		return nil
+	}
 	return n
 }
 
-func yamlMappingEntries(m *yaml.Node, visited map[*yaml.Node]bool) []yamlMapEntry {
+func yamlMappingEntries(m *yaml.Node, state *yamlParseState, depth int) []yamlMapEntry {
 	if m == nil || m.Kind != yaml.MappingNode {
 		return nil
 	}
-	if visited == nil {
-		visited = make(map[*yaml.Node]bool)
+	if state == nil {
+		state = newYAMLParseState()
 	}
-	if visited[m] {
+	if cached, ok := state.memo[m]; ok {
+		return cached
+	}
+	if state.inProgress[m] || depth > maxYAMLDepth || !state.consume() {
 		return nil
 	}
-	visited[m] = true
-	defer delete(visited, m)
+	state.inProgress[m] = true
+	defer delete(state.inProgress, m)
 
 	var direct []yamlMapEntry
 	explicitKeys := make(map[string]bool)
 	var mergeSources []*yaml.Node
+	seenMergeSrc := make(map[*yaml.Node]bool)
 
 	for i := 0; i+1 < len(m.Content); i += 2 {
+		if !state.consume() {
+			break
+		}
 		k := m.Content[i]
 		v := m.Content[i+1]
 		if k.Tag == "!!merge" || (k.Kind == yaml.ScalarNode && k.Value == "<<") {
@@ -377,11 +476,20 @@ func yamlMappingEntries(m *yaml.Node, visited map[*yaml.Node]bool) []yamlMapEntr
 			}
 			switch resolved.Kind {
 			case yaml.MappingNode:
-				mergeSources = append(mergeSources, resolved)
+				if !seenMergeSrc[resolved] {
+					seenMergeSrc[resolved] = true
+					mergeSources = append(mergeSources, resolved)
+				}
 			case yaml.SequenceNode:
 				for _, item := range resolved.Content {
+					if !state.consume() {
+						break
+					}
 					if target := resolveYAMLAlias(item); target != nil && target.Kind == yaml.MappingNode {
-						mergeSources = append(mergeSources, target)
+						if !seenMergeSrc[target] {
+							seenMergeSrc[target] = true
+							mergeSources = append(mergeSources, target)
+						}
 					}
 				}
 			}
@@ -391,20 +499,23 @@ func yamlMappingEntries(m *yaml.Node, visited map[*yaml.Node]bool) []yamlMapEntr
 		explicitKeys[k.Value] = true
 	}
 
-	if len(mergeSources) == 0 {
-		return direct
-	}
-
-	seenMerged := make(map[string]bool)
-	for _, src := range mergeSources {
-		for _, me := range yamlMappingEntries(src, visited) {
-			if explicitKeys[me.key.Value] || seenMerged[me.key.Value] {
-				continue
+	if len(mergeSources) > 0 {
+		seenMerged := make(map[string]bool)
+		for _, src := range mergeSources {
+			if state.budget <= 0 {
+				break
 			}
-			seenMerged[me.key.Value] = true
-			direct = append(direct, me)
+			for _, me := range yamlMappingEntries(src, state, depth+1) {
+				if explicitKeys[me.key.Value] || seenMerged[me.key.Value] {
+					continue
+				}
+				seenMerged[me.key.Value] = true
+				direct = append(direct, me)
+			}
 		}
 	}
+
+	state.memo[m] = direct
 	return direct
 }
 
@@ -537,18 +648,31 @@ func isWeakPasswordValue(val string) bool {
 	return weakPasswordValues[v]
 }
 
-func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding)) {
-	for _, entry := range yamlMappingEntries(svcNode, nil) {
+func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding), state *yamlParseState) {
+	var svcFlowComment *yaml.Node
+	if svcNode.Style&yaml.FlowStyle != 0 {
+		svcFlowComment = svcNode
+	}
+
+	for _, entry := range yamlMappingEntries(svcNode, state, 0) {
+		if state != nil && state.budget <= 0 {
+			break
+		}
 		keyName := strings.ToLower(strings.TrimSpace(entry.key.Value))
 		valNode := resolveYAMLAlias(entry.val)
 		if valNode == nil {
 			continue
 		}
 
+		var entryFlowComment *yaml.Node
+		if svcFlowComment != nil && svcFlowComment.Line == entry.val.Line {
+			entryFlowComment = svcFlowComment
+		}
+
 		switch keyName {
 		case "privileged":
 			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(valNode.Value), "true") {
-				if !isYAMLNodeIgnored("HYGIENE-DOCKER-PRIVILEGED", opts, entry.val, entry.key) {
+				if !isYAMLNodeIgnored("HYGIENE-DOCKER-PRIVILEGED", opts, entry.val, entry.key, entryFlowComment) {
 					emit(Finding{
 						File:        displayPath,
 						Line:        nodeLine(entry.val, entry.key),
@@ -563,7 +687,7 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 
 		case "network_mode":
 			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(valNode.Value), "host") {
-				if !isYAMLNodeIgnored("HYGIENE-DOCKER-HOST-NETWORK", opts, entry.val, entry.key) {
+				if !isYAMLNodeIgnored("HYGIENE-DOCKER-HOST-NETWORK", opts, entry.val, entry.key, entryFlowComment) {
 					emit(Finding{
 						File:        displayPath,
 						Line:        nodeLine(entry.val, entry.key),
@@ -577,32 +701,57 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 			}
 
 		case "volumes":
-			inspectComposeVolumes(valNode, lines, displayPath, opts, emit)
+			inspectComposeVolumes(valNode, lines, displayPath, opts, emit, state, svcFlowComment)
 
 		case "ports":
-			inspectComposePorts(valNode, displayPath, opts, emit)
+			inspectComposePorts(valNode, displayPath, opts, emit, state, svcFlowComment)
 
 		case "environment":
-			inspectComposeEnvOrArgs(valNode, lines, displayPath, opts, emit)
+			inspectComposeEnvOrArgs(valNode, lines, displayPath, opts, emit, state, svcFlowComment)
 
 		case "build":
 			if valNode.Kind == yaml.MappingNode {
-				for _, be := range yamlMappingEntries(valNode, nil) {
+				for _, be := range yamlMappingEntries(valNode, state, 0) {
 					if strings.EqualFold(strings.TrimSpace(be.key.Value), "args") {
 						if argsNode := resolveYAMLAlias(be.val); argsNode != nil {
-							inspectComposeEnvOrArgs(argsNode, lines, displayPath, opts, emit)
+							inspectComposeEnvOrArgs(argsNode, lines, displayPath, opts, emit, state, svcFlowComment)
+						}
+					}
+				}
+			}
+
+		case "healthcheck":
+			if valNode.Kind == yaml.MappingNode {
+				var hcFlowComment *yaml.Node
+				if valNode.Style&yaml.FlowStyle != 0 {
+					hcFlowComment = valNode
+				}
+				for _, he := range yamlMappingEntries(valNode, state, 0) {
+					if strings.EqualFold(strings.TrimSpace(he.key.Value), "test") {
+						if testNode := resolveYAMLAlias(he.val); testNode != nil {
+							inspectComposeGenericScalars(he.val, testNode, lines, displayPath, opts, emit, state, make(map[*yaml.Node]bool), 0, hcFlowComment, svcFlowComment)
 						}
 					}
 				}
 			}
 
 		case "command", "entrypoint":
-			inspectComposeGenericScalars(entry.val, valNode, lines, displayPath, opts, emit)
+			inspectComposeGenericScalars(entry.val, valNode, lines, displayPath, opts, emit, state, make(map[*yaml.Node]bool), 0, svcFlowComment)
 		}
 	}
 }
 
-func inspectComposeVolumes(valNode *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding)) {
+func matchDockerSocketPath(s string) (string, bool) {
+	if strings.Contains(s, "/var/run/docker.sock") {
+		return "/var/run/docker.sock", true
+	}
+	if strings.Contains(s, "/run/docker.sock") {
+		return "/run/docker.sock", true
+	}
+	return "", false
+}
+
+func inspectComposeVolumes(valNode *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding), state *yamlParseState, svcFlowComment *yaml.Node) {
 	if valNode.Kind != yaml.SequenceNode {
 		return
 	}
@@ -612,56 +761,77 @@ func inspectComposeVolumes(valNode *yaml.Node, lines []string, displayPath strin
 	}
 
 	for _, rawItem := range valNode.Content {
+		if !state.consume() {
+			break
+		}
 		item := resolveYAMLAlias(rawItem)
 		if item == nil {
 			continue
 		}
 		switch item.Kind {
 		case yaml.ScalarNode:
+			foundSocket := false
 			if rawItem == item {
 				if ml := scalarSourceLines(item, lines); len(ml) > 0 {
 					for _, sl := range ml {
-						if strings.Contains(sl.text, "/var/run/docker.sock") {
-							emit(dockerSocketFinding(displayPath, sl.lineNum))
+						if sock, ok := matchDockerSocketPath(sl.text); ok {
+							emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
+							foundSocket = true
 						}
 					}
-					continue
 				}
 			}
-			if strings.Contains(item.Value, "/var/run/docker.sock") {
-				commentNodes := []*yaml.Node{rawItem, item}
-				if flowSeqComment != nil && flowSeqComment.Line == rawItem.Line {
-					commentNodes = append(commentNodes, flowSeqComment)
-				}
-				if !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
-					emit(dockerSocketFinding(displayPath, nodeLine(rawItem, item)))
+			if !foundSocket {
+				if sock, ok := matchDockerSocketPath(item.Value); ok {
+					commentNodes := []*yaml.Node{rawItem, item}
+					if flowSeqComment != nil && flowSeqComment.Line == rawItem.Line {
+						commentNodes = append(commentNodes, flowSeqComment)
+					}
+					if svcFlowComment != nil && svcFlowComment.Line == rawItem.Line {
+						commentNodes = append(commentNodes, svcFlowComment)
+					}
+					if !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
+						emit(dockerSocketFinding(displayPath, nodeLine(rawItem, item), sock))
+					}
 				}
 			}
 		case yaml.MappingNode:
-			for _, ve := range yamlMappingEntries(item, nil) {
+			for _, ve := range yamlMappingEntries(item, state, 0) {
 				vKey := strings.ToLower(strings.TrimSpace(ve.key.Value))
 				if vKey != "source" && vKey != "target" {
 					continue
 				}
 				vVal := resolveYAMLAlias(ve.val)
-				if vVal != nil && vVal.Kind == yaml.ScalarNode && strings.Contains(vVal.Value, "/var/run/docker.sock") {
-					if !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, ve.val, ve.key, rawItem, item) {
-						emit(dockerSocketFinding(displayPath, nodeLine(ve.val, ve.key)))
+				if vVal != nil && vVal.Kind == yaml.ScalarNode {
+					if sock, ok := matchDockerSocketPath(vVal.Value); ok {
+						commentNodes := []*yaml.Node{ve.val, ve.key, rawItem, item}
+						if flowSeqComment != nil && flowSeqComment.Line == ve.val.Line {
+							commentNodes = append(commentNodes, flowSeqComment)
+						}
+						if svcFlowComment != nil && svcFlowComment.Line == ve.val.Line {
+							commentNodes = append(commentNodes, svcFlowComment)
+						}
+						if !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
+							emit(dockerSocketFinding(displayPath, nodeLine(ve.val, ve.key), sock))
+						}
+						break
 					}
-					break
 				}
 			}
 		}
 	}
 }
 
-func dockerSocketFinding(displayPath string, lineNum int) Finding {
+func dockerSocketFinding(displayPath string, lineNum int, sockPath string) Finding {
+	if sockPath == "" {
+		sockPath = "/var/run/docker.sock"
+	}
 	return Finding{
 		File:        displayPath,
 		Line:        lineNum,
 		RuleID:      "HYGIENE-DOCKER-SOCKET",
-		Description: "Docker socket (/var/run/docker.sock) is mounted inside container",
-		Match:       "/var/run/docker.sock",
+		Description: fmt.Sprintf("Docker socket (%s) is mounted inside container", sockPath),
+		Match:       sockPath,
 		Severity:    SeverityHigh,
 		FixHint:     "Avoid mounting docker.sock unless strictly required, as it grants host root access.",
 	}
@@ -684,14 +854,17 @@ func weakPasswordFinding(displayPath string, lineNum int, key, sep, rawVal strin
 	}
 }
 
-func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding)) {
+func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding), state *yamlParseState, svcFlowComment *yaml.Node) {
 	switch node.Kind {
 	case yaml.MappingNode:
 		var flowMapComment *yaml.Node
 		if node.Style&yaml.FlowStyle != 0 {
 			flowMapComment = node
 		}
-		for _, e := range yamlMappingEntries(node, nil) {
+		for _, e := range yamlMappingEntries(node, state, 0) {
+			if !state.consume() {
+				break
+			}
 			envKey := strings.TrimSpace(e.key.Value)
 			envVal := resolveYAMLAlias(e.val)
 			if envVal == nil || envVal.Kind != yaml.ScalarNode {
@@ -701,6 +874,9 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 			commentNodes := []*yaml.Node{e.val, e.key}
 			if flowMapComment != nil && flowMapComment.Line == e.val.Line {
 				commentNodes = append(commentNodes, flowMapComment)
+			}
+			if svcFlowComment != nil && svcFlowComment.Line == e.val.Line {
+				commentNodes = append(commentNodes, svcFlowComment)
 			}
 
 			var ml []struct {
@@ -730,27 +906,32 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 			}
 
 			// Multiline scalar body inspection (comments inside scalar text never suppress).
+			foundSocket := false
+			foundWeak := false
 			if len(ml) > 0 {
 				for _, sl := range ml {
-					if strings.Contains(sl.text, "/var/run/docker.sock") {
-						emit(dockerSocketFinding(displayPath, sl.lineNum))
+					if sock, ok := matchDockerSocketPath(sl.text); ok {
+						emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
+						foundSocket = true
 					}
 					for _, m := range weakPasswordPattern.FindAllStringSubmatch(sl.text, -1) {
 						if len(m) < 4 {
 							continue
 						}
 						emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
+						foundWeak = true
 					}
 				}
-				continue
 			}
 
-			// Single-line scalar embedded values.
+			// Single-line scalar or decoded multiline fallback when raw source lines had no match.
 			lineNum := nodeLine(e.val, e.key)
-			if strings.Contains(envVal.Value, "/var/run/docker.sock") && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
-				emit(dockerSocketFinding(displayPath, lineNum))
+			if !foundSocket {
+				if sock, ok := matchDockerSocketPath(envVal.Value); ok && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
+					emit(dockerSocketFinding(displayPath, lineNum, sock))
+				}
 			}
-			if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
+			if !foundWeak && !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
 				for _, m := range weakPasswordPattern.FindAllStringSubmatch(envVal.Value, -1) {
 					if len(m) < 4 {
 						continue
@@ -766,6 +947,9 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 			flowSeqComment = node
 		}
 		for _, rawItem := range node.Content {
+			if !state.consume() {
+				break
+			}
 			item := resolveYAMLAlias(rawItem)
 			if item == nil || item.Kind != yaml.ScalarNode {
 				continue
@@ -774,77 +958,113 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 			if flowSeqComment != nil && flowSeqComment.Line == rawItem.Line {
 				commentNodes = append(commentNodes, flowSeqComment)
 			}
+			if svcFlowComment != nil && svcFlowComment.Line == rawItem.Line {
+				commentNodes = append(commentNodes, svcFlowComment)
+			}
 
+			foundSocket := false
+			foundWeak := false
 			if rawItem == item {
 				if ml := scalarSourceLines(item, lines); len(ml) > 0 {
 					for _, sl := range ml {
-						if strings.Contains(sl.text, "/var/run/docker.sock") {
-							emit(dockerSocketFinding(displayPath, sl.lineNum))
+						if sock, ok := matchDockerSocketPath(sl.text); ok {
+							emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
+							foundSocket = true
 						}
 						for _, m := range weakPasswordPattern.FindAllStringSubmatch(sl.text, -1) {
 							if len(m) < 4 {
 								continue
 							}
 							emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
+							foundWeak = true
 						}
 					}
-					continue
 				}
 			}
 
 			lineNum := nodeLine(rawItem, item)
 			val := item.Value
-			if strings.Contains(val, "/var/run/docker.sock") && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
-				emit(dockerSocketFinding(displayPath, lineNum))
-			}
-
-			if k, v, hasEq := strings.Cut(val, "="); hasEq {
-				k = strings.TrimSpace(k)
-				v = strings.Trim(strings.TrimSpace(v), `"'`)
-				if weakPasswordKeyPattern.MatchString(k) && isWeakPasswordValue(v) {
-					if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-						emit(weakPasswordFinding(displayPath, lineNum, k, "=", v))
-					}
-					continue
+			if !foundSocket {
+				if sock, ok := matchDockerSocketPath(val); ok && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
+					emit(dockerSocketFinding(displayPath, lineNum, sock))
 				}
 			}
 
-			if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-				for _, m := range weakPasswordPattern.FindAllStringSubmatch(val, -1) {
-					if len(m) < 4 {
+			if !foundWeak {
+				if k, v, hasEq := strings.Cut(val, "="); hasEq {
+					k = strings.TrimSpace(k)
+					v = strings.Trim(strings.TrimSpace(v), `"'`)
+					if weakPasswordKeyPattern.MatchString(k) && isWeakPasswordValue(v) {
+						if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
+							emit(weakPasswordFinding(displayPath, lineNum, k, "=", v))
+						}
 						continue
 					}
-					emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
+				}
+
+				if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
+					for _, m := range weakPasswordPattern.FindAllStringSubmatch(val, -1) {
+						if len(m) < 4 {
+							continue
+						}
+						emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
+					}
 				}
 			}
 		}
 	}
 }
 
-func inspectComposeGenericScalars(rawNode, resolved *yaml.Node, lines []string, displayPath string, opts ScanOptions, emit func(Finding)) {
+func inspectComposeGenericScalars(
+	rawNode, resolved *yaml.Node,
+	lines []string,
+	displayPath string,
+	opts ScanOptions,
+	emit func(Finding),
+	state *yamlParseState,
+	visited map[*yaml.Node]bool,
+	depth int,
+	extraComments ...*yaml.Node,
+) {
+	if resolved == nil || depth > maxYAMLDepth || !state.consume() {
+		return
+	}
 	switch resolved.Kind {
 	case yaml.ScalarNode:
+		foundSocket := false
+		foundWeak := false
 		if rawNode == resolved {
 			if ml := scalarSourceLines(resolved, lines); len(ml) > 0 {
 				for _, sl := range ml {
-					if strings.Contains(sl.text, "/var/run/docker.sock") {
-						emit(dockerSocketFinding(displayPath, sl.lineNum))
+					if sock, ok := matchDockerSocketPath(sl.text); ok {
+						emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
+						foundSocket = true
 					}
 					for _, m := range weakPasswordPattern.FindAllStringSubmatch(sl.text, -1) {
 						if len(m) < 4 {
 							continue
 						}
 						emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
+						foundWeak = true
 					}
 				}
-				return
 			}
 		}
-		lineNum := nodeLine(rawNode, resolved)
-		if strings.Contains(resolved.Value, "/var/run/docker.sock") && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, rawNode) {
-			emit(dockerSocketFinding(displayPath, lineNum))
+
+		commentNodes := []*yaml.Node{rawNode}
+		for _, ec := range extraComments {
+			if ec != nil && rawNode != nil && ec.Line == rawNode.Line {
+				commentNodes = append(commentNodes, ec)
+			}
 		}
-		if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, rawNode) {
+
+		lineNum := nodeLine(rawNode, resolved)
+		if !foundSocket {
+			if sock, ok := matchDockerSocketPath(resolved.Value); ok && !isYAMLNodeIgnored("HYGIENE-DOCKER-SOCKET", opts, commentNodes...) {
+				emit(dockerSocketFinding(displayPath, lineNum, sock))
+			}
+		}
+		if !foundWeak && !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
 			for _, m := range weakPasswordPattern.FindAllStringSubmatch(resolved.Value, -1) {
 				if len(m) < 4 {
 					continue
@@ -853,15 +1073,30 @@ func inspectComposeGenericScalars(rawNode, resolved *yaml.Node, lines []string, 
 			}
 		}
 	case yaml.SequenceNode:
+		if visited == nil {
+			visited = make(map[*yaml.Node]bool)
+		}
+		if visited[resolved] {
+			return
+		}
+		visited[resolved] = true
+
+		nextExtra := extraComments
+		if resolved.Style&yaml.FlowStyle != 0 {
+			nextExtra = append(append([]*yaml.Node(nil), extraComments...), resolved)
+		}
 		for _, item := range resolved.Content {
+			if state != nil && state.budget <= 0 {
+				break
+			}
 			if rItem := resolveYAMLAlias(item); rItem != nil {
-				inspectComposeGenericScalars(item, rItem, lines, displayPath, opts, emit)
+				inspectComposeGenericScalars(item, rItem, lines, displayPath, opts, emit, state, visited, depth+1, nextExtra...)
 			}
 		}
 	}
 }
 
-func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOptions, emit func(Finding)) {
+func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOptions, emit func(Finding), state *yamlParseState, svcFlowComment *yaml.Node) {
 	if valNode.Kind != yaml.SequenceNode {
 		return
 	}
@@ -871,6 +1106,9 @@ func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOption
 	}
 
 	for _, rawItem := range valNode.Content {
+		if !state.consume() {
+			break
+		}
 		item := resolveYAMLAlias(rawItem)
 		if item == nil {
 			continue
@@ -886,6 +1124,9 @@ func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOption
 			commentNodes := []*yaml.Node{rawItem}
 			if flowSeqComment != nil && flowSeqComment.Line == rawItem.Line {
 				commentNodes = append(commentNodes, flowSeqComment)
+			}
+			if svcFlowComment != nil && svcFlowComment.Line == rawItem.Line {
+				commentNodes = append(commentNodes, svcFlowComment)
 			}
 			if isYAMLNodeIgnored("HYGIENE-DOCKER-EXPOSED-PORT", opts, commentNodes...) {
 				continue
@@ -904,7 +1145,13 @@ func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOption
 			var hostIP, published, target string
 			var lineNode *yaml.Node
 			commentNodes := []*yaml.Node{rawItem, item}
-			for _, pe := range yamlMappingEntries(item, nil) {
+			if flowSeqComment != nil && flowSeqComment.Line == rawItem.Line {
+				commentNodes = append(commentNodes, flowSeqComment)
+			}
+			if svcFlowComment != nil && svcFlowComment.Line == rawItem.Line {
+				commentNodes = append(commentNodes, svcFlowComment)
+			}
+			for _, pe := range yamlMappingEntries(item, state, 0) {
 				pVal := resolveYAMLAlias(pe.val)
 				if pVal == nil || pVal.Kind != yaml.ScalarNode {
 					continue
@@ -946,6 +1193,78 @@ func inspectComposePorts(valNode *yaml.Node, displayPath string, opts ScanOption
 	}
 }
 
+// splitComposePortParts splits a Docker Compose port spec on ':' strictly
+// outside ${...} variable interpolation expressions.
+func splitComposePortParts(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == '}' && depth > 0 {
+			depth--
+			continue
+		}
+		if s[i] == ':' && depth == 0 {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+// resolveComposeVarDefault extracts the default value from Docker Compose
+// ${VAR:-default} or ${VAR-default} expressions for static exposure checks.
+func resolveComposeVarDefault(val string) string {
+	s := strings.TrimSpace(val)
+	for depth := 0; depth < 8; depth++ {
+		if !strings.HasPrefix(s, "${") || !strings.HasSuffix(s, "}") {
+			break
+		}
+		inner := s[2 : len(s)-1]
+		braceDepth := 0
+		singleExpr := true
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '$' && i+1 < len(inner) && inner[i+1] == '{' {
+				braceDepth++
+				i++
+			} else if inner[i] == '}' {
+				if braceDepth == 0 {
+					singleExpr = false
+					break
+				}
+				braceDepth--
+			}
+		}
+		if !singleExpr || braceDepth != 0 {
+			break
+		}
+		idx := 0
+		for idx < len(inner) && (inner[idx] == '_' || (inner[idx] >= 'A' && inner[idx] <= 'Z') || (inner[idx] >= 'a' && inner[idx] <= 'z') || (idx > 0 && inner[idx] >= '0' && inner[idx] <= '9')) {
+			idx++
+		}
+		if idx == 0 || idx >= len(inner) {
+			break
+		}
+		rest := inner[idx:]
+		if strings.HasPrefix(rest, ":-") {
+			s = strings.TrimSpace(rest[2:])
+			continue
+		}
+		if strings.HasPrefix(rest, "-") {
+			s = strings.TrimSpace(rest[1:])
+			continue
+		}
+		break
+	}
+	return s
+}
+
 func parseComposeShortPort(spec string) (hostIP, published, target string) {
 	s := strings.TrimSpace(spec)
 	if slash := strings.LastIndexByte(s, '/'); slash != -1 {
@@ -956,14 +1275,14 @@ func parseComposeShortPort(spec string) (hostIP, published, target string) {
 	}
 	if strings.HasPrefix(s, "[") {
 		if closeIdx := strings.IndexByte(s, ']'); closeIdx != -1 {
-			hostIP = s[1:closeIdx]
+			hostIP = resolveComposeVarDefault(s[1:closeIdx])
 			rest := strings.TrimPrefix(s[closeIdx+1:], ":")
-			parts := strings.Split(rest, ":")
+			parts := splitComposePortParts(rest)
 			if len(parts) == 2 {
-				return hostIP, parts[0], parts[1]
+				return hostIP, resolveComposeVarDefault(parts[0]), resolveComposeVarDefault(parts[1])
 			}
 			if len(parts) == 1 {
-				return hostIP, "", parts[0]
+				return hostIP, "", resolveComposeVarDefault(parts[0])
 			}
 			return hostIP, "", ""
 		}
@@ -971,20 +1290,20 @@ func parseComposeShortPort(spec string) (hostIP, published, target string) {
 	if strings.HasPrefix(s, ":::") {
 		hostIP = "::"
 		rest := s[3:]
-		parts := strings.Split(rest, ":")
+		parts := splitComposePortParts(rest)
 		if len(parts) == 2 {
-			return hostIP, parts[0], parts[1]
+			return hostIP, resolveComposeVarDefault(parts[0]), resolveComposeVarDefault(parts[1])
 		}
-		return hostIP, "", rest
+		return hostIP, "", resolveComposeVarDefault(rest)
 	}
-	parts := strings.Split(s, ":")
+	parts := splitComposePortParts(s)
 	switch len(parts) {
 	case 3:
-		return parts[0], parts[1], parts[2]
+		return resolveComposeVarDefault(parts[0]), resolveComposeVarDefault(parts[1]), resolveComposeVarDefault(parts[2])
 	case 2:
-		return "", parts[0], parts[1]
+		return "", resolveComposeVarDefault(parts[0]), resolveComposeVarDefault(parts[1])
 	case 1:
-		return "", "", parts[0]
+		return "", "", resolveComposeVarDefault(parts[0])
 	default:
 		return "", "", ""
 	}
@@ -1035,6 +1354,9 @@ func containsSensitivePort(portSpec string) bool {
 }
 
 func classifyComposePortExposure(hostIP, published, target string) (string, bool) {
+	hostIP = resolveComposeVarDefault(hostIP)
+	published = resolveComposeVarDefault(published)
+	target = resolveComposeVarDefault(target)
 	if isLoopbackHostIP(hostIP) {
 		return "", false
 	}
@@ -1108,8 +1430,8 @@ func checkDockerComposeLineFallback(lines []string, displayPath string, opts Sca
 			})
 		}
 
-		if strings.Contains(line, "/var/run/docker.sock") && !isIgnored("HYGIENE-DOCKER-SOCKET") {
-			findings = append(findings, dockerSocketFinding(displayPath, lineNum))
+		if sock, ok := matchDockerSocketPath(line); ok && !isIgnored("HYGIENE-DOCKER-SOCKET") {
+			findings = append(findings, dockerSocketFinding(displayPath, lineNum, sock))
 		}
 
 		if !isIgnored("HYGIENE-WEAK-PASSWORD") {
@@ -1185,11 +1507,11 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
 
 func parseEnvKeys(p string) map[string]bool {
 	keys := make(map[string]bool)
-	if ok, err := isRegularNonSymlink(p); err != nil || !ok {
-		return keys
-	}
-	data, err := os.ReadFile(p)
+	data, err := readRegularFileLimited(p, maxFileSizeBytes)
 	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			warnf("skipping %s for env drift check (exceeds %d byte limit)", p, maxFileSizeBytes)
+		}
 		return keys
 	}
 	text, isBin := prepareTextContent(data)
@@ -1202,17 +1524,8 @@ func parseEnvKeys(p string) map[string]bool {
 		return keys
 	}
 	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		idx := strings.IndexByte(line, '=')
-		if idx <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:idx])
-		if key != "" {
+		key, _, ok := parseEnvAssignment(raw)
+		if ok && key != "" {
 			keys[key] = true
 		}
 	}
@@ -1220,81 +1533,235 @@ func parseEnvKeys(p string) map[string]bool {
 }
 
 func isEnvIgnoredInHierarchy(root, relPath string) bool {
+	// Collect directories from root down to path.Dir(relPath) so deeper
+	// .gitignore files override shallower ones just like Git.
+	var dirs []string
 	curDir := path.Dir(relPath)
 	for {
-		gitignorePath := filepath.Join(root, ".gitignore")
-		subRel := relPath
-		if curDir != "." && curDir != "" {
-			gitignorePath = filepath.Join(root, filepath.FromSlash(curDir), ".gitignore")
-			subRel = strings.TrimPrefix(relPath, curDir+"/")
-		}
-		if isRelPathIgnoredInFile(gitignorePath, subRel) {
-			return true
-		}
+		dirs = append(dirs, curDir)
 		if curDir == "." || curDir == "" {
 			break
 		}
 		curDir = path.Dir(curDir)
 	}
+	for i, j := 0, len(dirs)-1; i < j; i, j = i+1, j-1 {
+		dirs[i], dirs[j] = dirs[j], dirs[i]
+	}
+
+	ignored := false
+	for _, dir := range dirs {
+		gitignorePath := filepath.Join(root, ".gitignore")
+		subRel := relPath
+		if dir != "." && dir != "" {
+			gitignorePath = filepath.Join(root, filepath.FromSlash(dir), ".gitignore")
+			subRel = strings.TrimPrefix(relPath, dir+"/")
+		}
+		if matched, ign := isRelPathIgnoredInFile(gitignorePath, subRel); matched {
+			ignored = ign
+		}
+	}
+	return ignored
+}
+
+func matchGitignorePattern(pattern string, anchored, dirOnly bool, subRel string) bool {
+	subRel = strings.TrimPrefix(path.Clean(subRel), "./")
+	parts := strings.Split(subRel, "/")
+	base := parts[len(parts)-1]
+
+	// Build parent directory prefixes ("a", "a/b") and segment names ("a", "b").
+	var parentPrefixes []string
+	var parentSegments []string
+	if len(parts) > 1 {
+		parentSegments = parts[:len(parts)-1]
+		for i := 1; i < len(parts); i++ {
+			parentPrefixes = append(parentPrefixes, strings.Join(parts[:i], "/"))
+		}
+	}
+
+	matchOne := func(pat, candidate string) bool {
+		if candidate == pat {
+			return true
+		}
+		ok, _ := path.Match(pat, candidate)
+		return ok
+	}
+
+	if dirOnly {
+		if anchored {
+			for _, prefix := range parentPrefixes {
+				if matchOne(pattern, prefix) {
+					return true
+				}
+			}
+			return false
+		}
+		if strings.Contains(pattern, "/") {
+			for _, prefix := range parentPrefixes {
+				if matchOne(pattern, prefix) {
+					return true
+				}
+				segs := strings.Split(prefix, "/")
+				for i := 1; i < len(segs); i++ {
+					if matchOne(pattern, strings.Join(segs[i:], "/")) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		for _, seg := range parentSegments {
+			if matchOne(pattern, seg) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if anchored {
+		if matchOne(pattern, subRel) {
+			return true
+		}
+		for _, prefix := range parentPrefixes {
+			if matchOne(pattern, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if strings.Contains(pattern, "/") {
+		if matchOne(pattern, subRel) {
+			return true
+		}
+		for i := 1; i < len(parts); i++ {
+			if matchOne(pattern, strings.Join(parts[i:], "/")) {
+				return true
+			}
+		}
+		for _, prefix := range parentPrefixes {
+			if matchOne(pattern, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if matchOne(pattern, base) {
+		return true
+	}
+	for _, seg := range parentSegments {
+		if matchOne(pattern, seg) {
+			return true
+		}
+	}
 	return false
 }
 
-func isRelPathIgnoredInFile(gitignorePath, subRel string) bool {
-	if ok, err := isRegularNonSymlink(gitignorePath); err != nil || !ok {
-		return false
-	}
-	data, err := os.ReadFile(gitignorePath)
+func isRelPathIgnoredInFile(gitignorePath, subRel string) (matched bool, ignored bool) {
+	data, err := readRegularFileLimited(gitignorePath, maxFileSizeBytes)
 	if err != nil {
-		return false
+		return false, false
 	}
-	base := path.Base(subRel)
 	for _, line := range strings.Split(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		negated := false
+		if strings.HasPrefix(trimmed, "!") {
+			negated = true
+			trimmed = trimmed[1:]
+			if trimmed == "" {
+				continue
+			}
+		}
 		trimmed = strings.TrimPrefix(trimmed, "./")
+		dirOnly := strings.HasSuffix(trimmed, "/")
+		trimmed = strings.TrimSuffix(trimmed, "/")
+		if trimmed == "" {
+			continue
+		}
 		anchored := strings.HasPrefix(trimmed, "/")
 		pattern := strings.TrimPrefix(trimmed, "/")
 		if strings.HasPrefix(pattern, "**/") {
 			pattern = strings.TrimPrefix(pattern, "**/")
 			anchored = false
+		} else if strings.Contains(pattern, "/") {
+			anchored = true
 		}
 
-		if anchored || strings.Contains(pattern, "/") {
-			if subRel == pattern {
-				return true
-			}
-			if ok, _ := path.Match(pattern, subRel); ok {
-				return true
-			}
-			continue
-		}
-
-		if base == pattern {
-			return true
-		}
-		if ok, _ := path.Match(pattern, base); ok {
-			return true
+		if matchGitignorePattern(pattern, anchored, dirOnly, subRel) {
+			matched = true
+			ignored = !negated
 		}
 	}
-	return false
+	return matched, ignored
+}
+
+func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
+	line := strings.TrimSpace(rawLine)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", "", false
+	}
+	if len(line) > 6 && strings.EqualFold(line[:6], "export") && (line[6] == ' ' || line[6] == '\t') {
+		line = strings.TrimSpace(line[6:])
+	}
+
+	eqIdx := strings.IndexByte(line, '=')
+	if eqIdx <= 0 {
+		return "", "", false
+	}
+	key = strings.TrimSpace(line[:eqIdx])
+	if key == "" {
+		return "", "", false
+	}
+
+	valPart := strings.TrimSpace(line[eqIdx+1:])
+	if valPart == "" {
+		return key, "", true
+	}
+
+	if valPart[0] == '"' || valPart[0] == '\'' {
+		quote := valPart[0]
+		end := -1
+		for i := 1; i < len(valPart); i++ {
+			if quote == '"' && valPart[i] == '\\' {
+				i++
+				continue
+			}
+			if valPart[i] == quote {
+				end = i
+				break
+			}
+		}
+		if end != -1 {
+			after := strings.TrimSpace(valPart[end+1:])
+			if after == "" || strings.HasPrefix(after, "#") {
+				return key, strings.TrimSpace(valPart[1:end]), true
+			}
+		}
+	}
+
+	if hashIdx := strings.IndexByte(valPart, '#'); hashIdx != -1 {
+		valPart = valPart[:hashIdx]
+	}
+	return key, strings.TrimSpace(valPart), true
 }
 
 func checkUnsafeEnvFlagsWithOptions(envPath, displayPath string, opts ScanOptions) ([]Finding, error) {
-	ok, err := isRegularNonSymlink(envPath)
+	data, err := readRegularFileLimited(envPath, maxFileSizeBytes)
 	if err != nil {
+		if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
+			return nil, nil
+		}
+		if errors.Is(err, errFileTooLarge) {
+			warnf("skipping %s for env hygiene check (exceeds %d byte limit)", displayPath, maxFileSizeBytes)
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed to read %s: %w", displayPath, err)
 	}
-	if !ok {
-		return nil, nil
-	}
-	data, err := os.ReadFile(envPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read %s: %w", displayPath, err)
-	}
-	text, isBin := prepareTextContent(data)
-	if isBin {
+	text, skip := prepareTextContentForPath(data, displayPath)
+	if skip {
 		return nil, nil
 	}
 	return checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), displayPath, opts)
@@ -1312,23 +1779,20 @@ func checkUnsafeEnvFlagsReaderWithOptions(r io.Reader, displayPath string, opts 
 		if !opts.NoIgnore && shouldIgnoreRuleForPath(raw, "HYGIENE-DEBUG-ENABLED", displayPath) {
 			continue
 		}
-		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "#") || line == "" {
+		key, val, ok := parseEnvAssignment(raw)
+		if !ok {
 			continue
 		}
 
-		if cIdx := strings.Index(line, " #"); cIdx != -1 {
-			line = strings.TrimSpace(line[:cIdx])
-		}
-
-		upper := strings.ToUpper(strings.ReplaceAll(line, " ", ""))
-		if upper == "DEBUG=TRUE" || upper == "DEBUG=1" {
+		upperKey := strings.ToUpper(key)
+		upperVal := strings.ToUpper(val)
+		if (upperKey == "DEBUG" || strings.HasSuffix(upperKey, "_DEBUG")) && (upperVal == "TRUE" || upperVal == "1") {
 			findings = append(findings, Finding{
 				File:        displayPath,
 				Line:        lineNum,
 				RuleID:      "HYGIENE-DEBUG-ENABLED",
 				Description: "Debug mode is enabled in " + displayPath,
-				Match:       line,
+				Match:       key + "=" + val,
 				Severity:    SeverityMedium,
 				FixHint:     "Ensure DEBUG=false in production environments.",
 			})

@@ -34,12 +34,12 @@ $ envguard scan .
 - **Git History Scanning (`--history`):** Streams unique Git blobs via `git cat-file --batch` across every path where each blob appeared, uncovering secrets and `.env` files committed in past revisions — even after deletion or copying from ignored paths — with `--max-commits` and `--no-ignore`.
 - **Incremental Adoption via Baselines (`--baseline`):** Snapshot legacy findings as secret-free SHA-256 fingerprints derived from raw secret hashes (`--write-baseline`) so CI fails on any newly introduced or rotated secret.
 - **Config Hygiene Across the Whole Repo:**
-  - Checks `.env` files at the root **and** in subdirectories (e.g. `backend/.env`) against `.gitignore` (respecting explicit literal paths in `.envguardignore`) without following symlinks.
-  - Flags `DEBUG=true` in unignored, staged, or historical `.env` files (including UTF-16 `.env` files).
+  - Checks `.env` files at the root **and** in subdirectories (e.g. `backend/.env`) against `.gitignore` (with ordered rules, `!` negation, directory prefixes outside Git, `git rm --cached` guidance for force-tracked files, and explicit literal paths in `.envguardignore`) without following symlinks.
+  - Flags `DEBUG=true` / `*_DEBUG=true` (including `export`, quoted values, and inline comments) in unignored, staged, or historical `.env` files (including UTF-16 `.env` files).
   - Detects key drift between `.env` and `.env.example` per directory.
-  - Audits `docker-compose.yml` / `compose.yml` with real `yaml.v3` AST parsing for `privileged: true`, `network_mode: host`, mounted `docker.sock`, exposed `ports`, and weak/default passwords across mappings, sequences, anchors/aliases, and multiline scalars.
-  - Flags oversized text files (>5MB) with `HIGH` severity `SCAN-FILE-TOO-LARGE` (using bounded 4 KiB sampling in `--staged` to prevent OOM) instead of silently bypassing them.
-- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook (refusing symlinked hooks/directories even with `--force`, verifying/restoring `0755` permissions, `.bak` backups on `--force`, and warnings for custom hooks or global `core.hooksPath`), `envguard scan --staged` reads both files and `.envguardignore` strictly from the Git index, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** output enforce checks server-side.
+  - Audits `docker-compose.yml` / `compose.yml` with bounded, cycle/DAG-safe `yaml.v3` AST parsing for `privileged: true`, `network_mode: host`, mounted `/var/run/docker.sock` and `/run/docker.sock`, `healthcheck.test`, exposed `ports` (including `${VAR:-default}`), and weak/default passwords across mappings, sequences, anchors/aliases, and multiline scalars.
+  - Flags oversized text files (>5MB) with `HIGH` severity `SCAN-FILE-TOO-LARGE` (using bounded 4 KiB sampling in `--staged` to prevent OOM) and scans printable text extracted from NUL-padded or polyglot text-extension files with a warning on `stderr`.
+- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook atomically (checking all ancestor components of `core.hooksPath` for symlinks, refusing global `core.hooksPath` by default unless `--allow-global` is passed, verifying/restoring `0755` permissions, `.bak` backups on `--force`, and resolving `envguard` via `PATH` or fallback binary path), `envguard scan --staged` reads both files and `.envguardignore` strictly from Git index stage `0`, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** (`partialFingerprints`) output enforce checks server-side.
 
 ## Installation
 
@@ -68,7 +68,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.6.3
+        uses: 20TIET04/envguard@v1.6.4
         with:
           mode: dir # or "history"
           sarif-file: envguard.sarif
@@ -87,7 +87,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.6.3
+    rev: v1.6.4
     hooks:
       - id: envguard
 ```
@@ -95,8 +95,9 @@ repos:
 ## Usage
 
 ```bash
-# Scan the current repository
+# Scan the current repository or a single file
 envguard scan .
+envguard scan path/to/config.env
 
 # Scan only Git staged files (reads files & .envguardignore from Git index only)
 envguard scan --staged
@@ -116,8 +117,10 @@ envguard scan --sarif . > envguard.sarif
 # Fail only on high or critical findings
 envguard scan --fail-on high .
 
-# Install automatic Git pre-commit hook (use --force to overwrite with backup)
+# Install automatic Git pre-commit hook
+# (use --force to overwrite with backup; pass --allow-global to permit a global core.hooksPath)
 envguard init
+envguard init --allow-global
 
 # Print installed version
 envguard version
@@ -129,7 +132,7 @@ envguard version
 | --------- | ------- |
 | `0` | Scan completed successfully with no secrets or config hygiene issues meeting `--fail-on` severity (or command succeeded). |
 | `1` | Scan completed and found one or more secrets or configuration hygiene issues meeting `--fail-on` severity. |
-| `2` | Operational, input, file I/O, security (e.g. symlinked hook), or Git error. |
+| `2` | Operational, input, file I/O, security (e.g. symlink root, symlinked hook/ancestor, or unconfirmed global `core.hooksPath`), or Git error. |
 
 ## Ignoring False Positives
 
@@ -153,8 +156,8 @@ fixtures/.env
 
 `envguard` is designed as a fast local pre-push guardrail and CI check — not a single line of defense. Always pair it with server-side protections such as GitHub Secret Scanning / Push Protection.
 
-- **Symlinks:** Symlinked files and directories are intentionally skipped during scans and rejected during `envguard init` so the tool never reads outside the repository or modifies symlink targets.
-- **Binary files:** Files containing multiple null bytes (`0x00`) or predominantly non-printable binary data (excluding UTF-16/UTF-32 text) are skipped as binary.
+- **Symlinks:** Symlinked files and directories inside scanned repositories are intentionally skipped, symlink scan roots are rejected with exit code `2`, and symlinked hook paths/ancestors are rejected during `envguard init`.
+- **Binary files:** True binary files (such as `.png`, `.jpg`, `.pdf`, `.bin`) are skipped cleanly; files with known text/code/config extensions containing high NUL padding or binary headers are scanned via extracted printable text with a `stderr` warning.
 - **Oversized text files:** Text files larger than 5MB are not scanned line-by-line; instead, they emit a `HIGH`-severity `SCAN-FILE-TOO-LARGE` finding so they cannot bypass review silently.
 - **Submodules & nested repos:** Git submodules and nested Git repositories are skipped and should be scanned independently.
 - **Hook bypasses:** Local Git hooks can always be bypassed with `git commit --no-verify`, so running the `envguard` GitHub Action in CI is strongly recommended.

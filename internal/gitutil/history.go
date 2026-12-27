@@ -43,10 +43,9 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 
 	args := []string{
 		"-C", repoRoot,
-		"-c", "core.quotepath=false",
 		"log", "--all", "--root", "-m",
 		"--raw", "--no-renames", "--no-abbrev",
-		"--diff-filter=ACMRT",
+		"--diff-filter=ACMRT", "-z",
 		"--format=ENVGUARD_COMMIT:%H",
 	}
 	if maxCommits > 0 {
@@ -70,28 +69,81 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 	var order []string
 	currentCommit := ""
 
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "ENVGUARD_COMMIT:") {
-			currentCommit = strings.TrimSpace(strings.TrimPrefix(line, "ENVGUARD_COMMIT:"))
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	readNULToken := func() (string, bool, error) {
+		b, err := br.ReadBytes(0)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(b) == 0 {
+					return "", false, nil
+				}
+				return string(b), true, nil
+			}
+			return "", false, err
+		}
+		return string(b[:len(b)-1]), true, nil
+	}
+
+	var scanErr error
+	for {
+		tok, ok, err := readNULToken()
+		if err != nil {
+			scanErr = err
+			break
+		}
+		if !ok {
+			break
+		}
+
+		header := strings.TrimLeft(tok, "\r\n")
+		if strings.HasPrefix(header, "ENVGUARD_COMMIT:") {
+			currentCommit = strings.TrimSpace(strings.TrimPrefix(header, "ENVGUARD_COMMIT:"))
 			continue
 		}
-		if !strings.HasPrefix(line, ":") || currentCommit == "" {
+		if !strings.HasPrefix(header, ":") || currentCommit == "" {
 			continue
 		}
-		meta, filePath, ok := strings.Cut(line, "\t")
-		if !ok || filePath == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
+
+		fields := strings.Fields(header)
 		if len(fields) < 5 {
 			continue
 		}
 		newMode := fields[1]
 		newSHA := fields[3]
-		if newMode == "160000" || newSHA == zeroGitSHA {
+		status := fields[4]
+
+		var filePath string
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			_, ok1, err1 := readNULToken()
+			if err1 != nil {
+				scanErr = err1
+				break
+			}
+			if !ok1 {
+				break
+			}
+			dstPath, ok2, err2 := readNULToken()
+			if err2 != nil {
+				scanErr = err2
+				break
+			}
+			if !ok2 {
+				break
+			}
+			filePath = dstPath
+		} else {
+			p, ok1, err1 := readNULToken()
+			if err1 != nil {
+				scanErr = err1
+				break
+			}
+			if !ok1 {
+				break
+			}
+			filePath = p
+		}
+
+		if newMode == "160000" || newSHA == zeroGitSHA || filePath == "" {
 			continue
 		}
 
@@ -105,7 +157,6 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 		pathMap[filePath] = currentCommit
 	}
 
-	scanErr := sc.Err()
 	waitErr := cmd.Wait()
 	if scanErr != nil {
 		return nil, fmt.Errorf("error reading git log output: %w", scanErr)

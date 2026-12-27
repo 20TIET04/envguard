@@ -94,7 +94,7 @@ runs:
 
         if [ -n "$INPUT_SARIF_FILE" ]; then
           ARGS+=("--sarif")
-          "$RUNNER_TEMP/envguard" "${ARGS[@]}" "$INPUT_PATH" > "$INPUT_SARIF_FILE"
+          "$RUNNER_TEMP/envguard" "${ARGS[@]}" -- "$INPUT_PATH" > "$INPUT_SARIF_FILE"
         else
-          "$RUNNER_TEMP/envguard" "${ARGS[@]}" "$INPUT_PATH"
+          "$RUNNER_TEMP/envguard" "${ARGS[@]}" -- "$INPUT_PATH"
         fi

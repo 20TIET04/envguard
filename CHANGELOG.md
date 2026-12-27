@@ -2,6 +2,40 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.4] - 2026-12-27
+
+### Security Fixes & DoS Hardening
+- **YAML Circular Alias Stack Overflow & Merge-Key DAG Bomb Prevention (N1–N2):**
+  - Added cycle detection (`visited`), recursion depth limit (`32`), and a shared node-visit budget (`10,000`) to `inspectComposeGenericScalars` and recursive YAML AST traversals so circular aliases (`command: &loop [ *loop ]`) terminate safely without crashing.
+  - Added memoization (`memo`), `inProgress` cycle tracking, merge-source deduplication, and a shared visit budget to `yamlMappingEntries` so exponential `O(2^d)` merge-key DAG bombs (`<<: [*a, *a]`) complete in milliseconds.
+- **Root Symlink Fail-Closed Enforcement (N3):** `ScanDirWithOptions` and `checkConfigHygiene` now check `os.Lstat` on the scan root before walking and return an explicit security error (exit code `2`) when the root itself is a symlink.
+- **Git History NUL-Delimited Parsing (`--history`):** Switched `gitutil.HistoryBlobs` to `git log --raw -z` with streaming NUL-delimited parsing so paths containing `\t`, `\n`, or quotes are never quoted or bypassed for `.env`, `docker-compose.yml`, and `.envguardignore` checks.
+- **Text-Extension NUL Padding & Polyglot Protection:** Defined an explicit text/code/config extension allowlist (`.txt`, `.env*`, `.js`, `.ts`, `.py`, `.go`, `.yml`, `.yaml`, `.json`, `.sh`, `Dockerfile*`, `compose*.yml`, etc.). Files with these extensions within the 5 MiB limit that contain >35% NUL padding or binary headers (such as PNG polyglots) are no longer silently skipped; NUL/non-printable bytes are stripped to scan printable segments while emitting a warning to `stderr`, and true binary files (`.png`, `.jpg`, `.pdf`, `.bin`, etc.) remain cleanly skipped with exit code `0`.
+- **`envguard init` Hardening:**
+  - Inspected all ancestor path components of `hooksDir` via `os.Lstat` so `core.hooksPath=<symlink_ancestor>/subhooks` is rejected with exit code `2`.
+  - Switched hook writes (and permission restoration) to atomic `os.CreateTemp` + `Chmod(0755)` + `os.Rename` inside `hooksDir` to close TOCTOU windows.
+  - Refused installing into global `core.hooksPath` by default (exit code `2`) and added `--allow-global` for explicit opt-in.
+  - Updated the generated `pre-commit` script to check `command -v envguard`, fall back to the validated absolute path of the `envguard` binary used during `init`, or print a clear diagnostic error instead of `envguard: not found`.
+- **Unified 5 MiB & `Lstat` File Read Bounds:** Added `readRegularFileLimited` and applied it across `.env` flag checks, `.env` drift key parsing, `.envguardignore`, `.gitignore`, and `LoadBaseline`, added `os.Lstat` + atomic writes to `WriteBaseline`, and enforced a 5 MiB `StagedFileSize` check inside `gitutil.IndexFileContent`.
+
+### Regression, Hygiene & Output Fixes
+- **Docker Compose Regressions & Improvements (N4–N7):**
+  - Added decoded multiline scalar fallback (`item.Value` at `item.Line`) in `inspectComposeVolumes`, `inspectComposeEnvOrArgs`, and `inspectComposeGenericScalars` for split `docker.sock` and weak-password payloads.
+  - Restored `healthcheck.test` inspection in `inspectComposeService`.
+  - Updated `parseComposeShortPort` and `classifyComposePortExposure` to split on `:` outside `${...}` and evaluate `${VAR:-default}` / `${VAR-default}` defaults.
+  - Propagated service-level flow-mapping `# envguard:ignore` comments in `inspectComposeService` (honoring `--no-ignore`).
+  - Added `/run/docker.sock` detection alongside `/var/run/docker.sock` in short, long, and fallback Compose checks.
+- **Staged Colon-Prefixed Paths (N8):** Used the explicit `:0:` Git index stage prefix across `StagedFileSize`, `StagedFileSample`, `StagedFileContent`, and `IndexFileContent` so staged files like `0:secret.txt` scan reliably.
+- **`.env` & `.gitignore` Hygiene Accuracy:**
+  - Updated `.env` unsafe-flag parsing to handle optional `export `, single/double-quoted values, adjacent unquoted `#comment`, and both `DEBUG` and `*_DEBUG` variables.
+  - Updated non-Git `.gitignore` evaluation to apply rules in order (last match wins) with `!` negation and directory prefixes (`backend/`).
+  - Improved `HYGIENE-ENV-NOT-IGNORED` `fix_hint` inside Git repositories to advise `git rm --cached <file>` when `.env` is force-tracked despite being listed in `.gitignore`.
+- **CLI Output, SARIF & CI Hardening:**
+  - Displayed `filepath.Base(root)` instead of `.` when scanning a single file (`envguard scan path/to/file.txt`).
+  - Auto-disabled ANSI colors on non-TTY outputs and when `NO_COLOR` is set, and sanitized ANSI escape sequences and control characters from printed output to prevent terminal injection.
+  - Added `partialFingerprints.primaryLocationLineHash` to SARIF 2.1.0 results for GitHub Code Scanning alert deduplication.
+  - Added `--` before `"$INPUT_PATH"` in `action.yml` to prevent flag injection, and pinned `staticcheck@2025.1.1` with Go `1.24.x` in `.github/workflows/ci.yml`.
+
 ## [v1.6.3] - 2026-12-27
 
 ### Security Fixes

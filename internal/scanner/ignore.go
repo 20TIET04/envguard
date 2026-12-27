@@ -3,8 +3,8 @@ package scanner
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -18,16 +18,14 @@ type IgnoreMatcher struct {
 
 func LoadIgnoreMatcher(root string) *IgnoreMatcher {
 	ignorePath := filepath.Join(root, ".envguardignore")
-	info, err := os.Lstat(ignorePath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return &IgnoreMatcher{}
-	}
-	f, err := os.Open(ignorePath)
+	data, err := readRegularFileLimited(ignorePath, maxFileSizeBytes)
 	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
+		}
 		return &IgnoreMatcher{}
 	}
-	defer f.Close()
-	return LoadIgnoreMatcherFromReader(f)
+	return LoadIgnoreMatcherFromReader(bytes.NewReader(data))
 }
 
 func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {

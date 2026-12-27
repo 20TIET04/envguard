@@ -99,17 +99,27 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			return fmt.Errorf("failed to read history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 		}
 		text, isBin := prepareTextContent(content)
-		if isBin {
-			return nil
-		}
+		var extractedText []byte
 
 		scanOpts := ScanOptions{NoIgnore: opts.NoIgnore}
 		var blobErrs []error
 		for _, hp := range paths {
+			scanData := text
+			if isBin {
+				if !isTextExtensionPath(hp.Path) {
+					continue
+				}
+				warnf("binary/NUL bytes detected in text-extension history file %s@%s; scanning extracted printable text", hp.Path, shortCommit(hp.Commit))
+				if extractedText == nil {
+					extractedText = extractPrintableText(content)
+				}
+				scanData = extractedText
+			}
+
 			var pathFindings []Finding
 
 			if IsSensitiveEnvFile(hp.Path) {
-				envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), hp.Path, scanOpts)
+				envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(scanData), hp.Path, scanOpts)
 				pathFindings = append(pathFindings, envFindings...)
 				if envErr != nil {
 					blobErrs = append(blobErrs, envErr)
@@ -117,14 +127,14 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			}
 
 			if IsDockerComposeFile(hp.Path) {
-				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), hp.Path, scanOpts)
+				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(scanData), hp.Path, scanOpts)
 				pathFindings = append(pathFindings, dcFindings...)
 				if dcErr != nil {
 					blobErrs = append(blobErrs, dcErr)
 				}
 			}
 
-			fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), hp.Path, rules, scanOpts)
+			fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(scanData), hp.Path, rules, scanOpts)
 			pathFindings = append(pathFindings, fileFindings...)
 			if fErr != nil {
 				blobErrs = append(blobErrs, fErr)

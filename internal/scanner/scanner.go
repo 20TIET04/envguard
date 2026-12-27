@@ -67,6 +67,52 @@ func warnf(format string, args ...any) {
 	}
 }
 
+var (
+	errSymlinkFile    = errors.New("symlink file")
+	errNotRegularFile = errors.New("not a regular file")
+	errFileTooLarge   = errors.New("file exceeds maximum size limit")
+)
+
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", errSymlinkFile, path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", errNotRegularFile, path)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w (%d > %d bytes): %s", errFileTooLarge, info.Size(), maxBytes, path)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if fdInfo, statErr := f.Stat(); statErr != nil {
+		return nil, statErr
+	} else if !fdInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", errNotRegularFile, path)
+	}
+
+	if maxBytes <= 0 {
+		return io.ReadAll(f)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w (> %d bytes): %s", errFileTooLarge, maxBytes, path)
+	}
+	return data, nil
+}
+
 func isOversizedBinaryFile(fullPath string) (bool, error) {
 	f, err := os.Open(fullPath)
 	if err != nil {
@@ -100,16 +146,83 @@ func ScanDir(root string) ([]Finding, error) {
 }
 
 func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
+	cleanRoot := filepath.Clean(root)
+	rootInfo, err := os.Lstat(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat %s: %w", root, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("security error: refusing to scan symlink root %s", root)
+	}
+
 	rules := DefaultRules()
+	if !rootInfo.IsDir() {
+		if !rootInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("security error: cannot scan non-regular file %s", root)
+		}
+		displayName := filepath.Base(cleanRoot)
+		if rootInfo.Size() == 0 {
+			return nil, nil
+		}
+		if rootInfo.Size() > maxFileSizeBytes {
+			isBin, binErr := isOversizedBinaryFile(cleanRoot)
+			if binErr != nil {
+				return nil, fmt.Errorf("failed to inspect %s: %w", displayName, binErr)
+			}
+			if isBin {
+				return nil, nil
+			}
+			warnf("skipping %s (%d bytes exceeds %d byte limit)", displayName, rootInfo.Size(), maxFileSizeBytes)
+			return []Finding{oversizedFileFinding(displayName, rootInfo.Size())}, nil
+		}
+
+		content, readErr := readRegularFileLimited(cleanRoot, maxFileSizeBytes)
+		if readErr != nil {
+			if errors.Is(readErr, errFileTooLarge) {
+				warnf("skipping %s (exceeds %d byte limit)", displayName, maxFileSizeBytes)
+				return []Finding{oversizedFileFinding(displayName, rootInfo.Size())}, nil
+			}
+			return nil, fmt.Errorf("failed to read %s: %w", displayName, readErr)
+		}
+
+		text, skip := prepareTextContentForPath(content, displayName)
+		if skip {
+			return nil, nil
+		}
+
+		var findings []Finding
+		var scanErrs []error
+		if IsSensitiveEnvFile(displayName) {
+			envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), displayName, opts)
+			findings = append(findings, envFindings...)
+			if envErr != nil {
+				scanErrs = append(scanErrs, envErr)
+			}
+		}
+		if IsDockerComposeFile(displayName) {
+			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), displayName, opts)
+			findings = append(findings, dcFindings...)
+			if dcErr != nil {
+				scanErrs = append(scanErrs, dcErr)
+			}
+		}
+		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), displayName, rules, opts)
+		findings = append(findings, fileFindings...)
+		if fErr != nil {
+			scanErrs = append(scanErrs, fErr)
+		}
+		return findings, errors.Join(scanErrs...)
+	}
+
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
-		matcher = LoadIgnoreMatcher(root)
+		matcher = LoadIgnoreMatcher(cleanRoot)
 	}
-	isRepo := gitutil.IsGitRepo(root)
+	isRepo := gitutil.IsGitRepo(cleanRoot)
 	var findings []Finding
 	var scanErrs []error
 
-	hygieneFindings, hErr := checkConfigHygiene(root, matcher, opts)
+	hygieneFindings, hErr := checkConfigHygiene(cleanRoot, matcher, opts)
 	findings = append(findings, hygieneFindings...)
 	if hErr != nil {
 		scanErrs = append(scanErrs, hErr)
@@ -118,7 +231,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	var entries []fileEntry
 	var relPaths []string
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -130,7 +243,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if d.IsDir() {
-			if path != root {
+			if path != cleanRoot {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
@@ -153,7 +266,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return nil
 		}
 
-		relPath, err := filepath.Rel(root, path)
+		relPath, err := filepath.Rel(cleanRoot, path)
 		if err != nil {
 			relPath = path
 		}
@@ -173,7 +286,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	ignored := map[string]bool{}
 	if isRepo {
 		var ignErr error
-		ignored, ignErr = gitutil.IgnoredFiles(root, relPaths)
+		ignored, ignErr = gitutil.IgnoredFiles(cleanRoot, relPaths)
 		if ignErr != nil {
 			scanErrs = append(scanErrs, ignErr)
 		}
@@ -198,14 +311,22 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			continue
 		}
 
-		content, err := os.ReadFile(e.fullPath)
+		content, err := readRegularFileLimited(e.fullPath, maxFileSizeBytes)
 		if err != nil {
+			if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
+				continue
+			}
+			if errors.Is(err, errFileTooLarge) {
+				warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+				findings = append(findings, oversizedFileFinding(e.relPath, e.size))
+				continue
+			}
 			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relPath, err))
 			continue
 		}
 
-		text, isBin := prepareTextContent(content)
-		if isBin {
+		text, skip := prepareTextContentForPath(content, e.relPath)
+		if skip {
 			continue
 		}
 
@@ -305,8 +426,8 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 			continue
 		}
 
-		text, isBin := prepareTextContent(content)
-		if isBin {
+		text, skip := prepareTextContentForPath(content, relPath)
+		if skip {
 			continue
 		}
 
@@ -1193,6 +1314,160 @@ func prepareTextContent(data []byte) ([]byte, bool) {
 		return cleaned, false
 	}
 	return data, false
+}
+
+var textFileExtensions = map[string]bool{
+	".txt":        true,
+	".env":        true,
+	".js":         true,
+	".ts":         true,
+	".jsx":        true,
+	".tsx":        true,
+	".mjs":        true,
+	".cjs":        true,
+	".py":         true,
+	".go":         true,
+	".yml":        true,
+	".yaml":       true,
+	".json":       true,
+	".jsonc":      true,
+	".sh":         true,
+	".bash":       true,
+	".zsh":        true,
+	".rb":         true,
+	".php":        true,
+	".java":       true,
+	".conf":       true,
+	".cfg":        true,
+	".ini":        true,
+	".toml":       true,
+	".tf":         true,
+	".tfvars":     true,
+	".hcl":        true,
+	".xml":        true,
+	".sql":        true,
+	".properties": true,
+	".asc":        true,
+	".pem":        true,
+	".key":        true,
+	".md":         true,
+	".markdown":   true,
+	".html":       true,
+	".htm":        true,
+	".css":        true,
+	".scss":       true,
+	".less":       true,
+	".c":          true,
+	".h":          true,
+	".cc":         true,
+	".cpp":        true,
+	".hpp":        true,
+	".cs":         true,
+	".rs":         true,
+	".kt":         true,
+	".kts":        true,
+	".swift":      true,
+	".scala":      true,
+	".groovy":     true,
+	".dart":       true,
+	".lua":        true,
+	".pl":         true,
+	".r":          true,
+	".ps1":        true,
+	".bat":        true,
+	".cmd":        true,
+	".mk":         true,
+	".vue":        true,
+	".svelte":     true,
+	".proto":      true,
+	".graphql":    true,
+	".gql":        true,
+	".csv":        true,
+	".tsv":        true,
+	".log":        true,
+}
+
+func isTextExtensionPath(relPath string) bool {
+	base := strings.ToLower(filepath.Base(relPath))
+	ext := strings.ToLower(filepath.Ext(base))
+	if strings.HasPrefix(base, ".env") || isDockerfileName(base, ext) || IsDockerComposeFile(relPath) {
+		return true
+	}
+	switch base {
+	case "makefile", "gnumakefile", "jenkinsfile", "vagrantfile", "procfile", "gemfile", "rakefile":
+		return true
+	}
+	return textFileExtensions[ext]
+}
+
+// extractPrintableText strips NUL bytes and non-printable binary sequences from
+// a text-extension file (such as NUL-padded or polyglot files) while preserving
+// newlines and printable UTF-8 segments for secret scanning.
+func extractPrintableText(data []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(data))
+	lastSep := true
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b == 0 {
+			if !lastSep {
+				out.WriteByte(' ')
+				lastSep = true
+			}
+			i++
+			continue
+		}
+		if b == '\n' || b == '\r' || b == '\t' {
+			out.WriteByte(b)
+			lastSep = true
+			i++
+			continue
+		}
+		if b >= 0x20 && b < 0x7F {
+			out.WriteByte(b)
+			lastSep = (b == ' ')
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if !lastSep {
+				out.WriteByte(' ')
+				lastSep = true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 {
+			if !lastSep {
+				out.WriteByte(' ')
+				lastSep = true
+			}
+			i++
+			continue
+		}
+		if unicode.IsPrint(r) {
+			out.Write(data[i : i+size])
+			lastSep = unicode.IsSpace(r)
+		} else if !lastSep {
+			out.WriteByte(' ')
+			lastSep = true
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+func prepareTextContentForPath(data []byte, relPath string) ([]byte, bool) {
+	text, isBin := prepareTextContent(data)
+	if !isBin {
+		return text, false
+	}
+	if !isTextExtensionPath(relPath) {
+		return nil, true
+	}
+	warnf("binary/NUL bytes detected in text-extension file %s; scanning extracted printable text", relPath)
+	return extractPrintableText(data), false
 }
 
 var knownBinarySignatures = [][]byte{

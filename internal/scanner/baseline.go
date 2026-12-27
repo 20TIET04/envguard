@@ -76,20 +76,58 @@ func BuildBaseline(findings []Finding) Baseline {
 }
 
 func WriteBaseline(path string, findings []Finding) error {
+	cleanPath := filepath.Clean(path)
+	if info, err := os.Lstat(cleanPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("security error: refusing to write baseline to symlink %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("security error: refusing to write baseline to non-regular file %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to inspect baseline path %s: %w", path, err)
+	}
+
 	b := BuildBaseline(findings)
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode baseline: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0644); err != nil {
+
+	dir := filepath.Dir(cleanPath)
+	tmpFile, err := os.CreateTemp(dir, ".envguard-baseline.*.tmp")
+	if err != nil {
 		return fmt.Errorf("failed to write baseline to %s: %w", path, err)
 	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write baseline to %s: %w", path, err)
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to set permissions on baseline %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close baseline %s: %w", path, err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		return fmt.Errorf("failed to write baseline to %s: %w", path, err)
+	}
+	cleanup = false
 	return nil
 }
 
 func LoadBaseline(path string) (Baseline, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegularFileLimited(path, maxFileSizeBytes)
 	if err != nil {
 		return Baseline{}, fmt.Errorf("failed to read baseline %s: %w", path, err)
 	}
