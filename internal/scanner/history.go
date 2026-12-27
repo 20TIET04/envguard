@@ -1,7 +1,6 @@
 package scanner
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -82,7 +81,7 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				return fmt.Errorf("failed to inspect history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 			}
-			if _, isBin := prepareTextContent(sample[:n]); isBin {
+			if shouldSkipOversizedBinary(paths[0].Path, sample[:n]) {
 				return nil
 			}
 			for _, hp := range paths {
@@ -98,48 +97,14 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 		if err != nil {
 			return fmt.Errorf("failed to read history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 		}
-		text, isBin := prepareTextContent(content)
-		var extractedText []byte
 
 		scanOpts := ScanOptions{NoIgnore: opts.NoIgnore}
 		var blobErrs []error
 		for _, hp := range paths {
-			scanData := text
-			if isBin {
-				if !isTextExtensionPath(hp.Path) {
-					continue
-				}
-				warnf("binary/NUL bytes detected in text-extension history file %s@%s; scanning extracted printable text", hp.Path, shortCommit(hp.Commit))
-				if extractedText == nil {
-					extractedText = extractPrintableText(content)
-				}
-				scanData = extractedText
-			}
-
-			var pathFindings []Finding
-
-			if IsSensitiveEnvFile(hp.Path) {
-				envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(scanData), hp.Path, scanOpts)
-				pathFindings = append(pathFindings, envFindings...)
-				if envErr != nil {
-					blobErrs = append(blobErrs, envErr)
-				}
-			}
-
-			if IsDockerComposeFile(hp.Path) {
-				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(scanData), hp.Path, scanOpts)
-				pathFindings = append(pathFindings, dcFindings...)
-				if dcErr != nil {
-					blobErrs = append(blobErrs, dcErr)
-				}
-			}
-
-			fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(scanData), hp.Path, rules, scanOpts)
-			pathFindings = append(pathFindings, fileFindings...)
+			pathFindings, fErr := scanFileContentWithRules(content, hp.Path, rules, scanOpts, IsSensitiveEnvFile(hp.Path))
 			if fErr != nil {
 				blobErrs = append(blobErrs, fErr)
 			}
-
 			for i := range pathFindings {
 				pathFindings[i].Commit = hp.Commit
 			}

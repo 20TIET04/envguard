@@ -39,14 +39,10 @@ func HooksDir(dir string) (string, error) {
 	return p, nil
 }
 
-// GlobalHooksPath returns the global core.hooksPath if it is active (not overridden locally).
-func GlobalHooksPath(dir string) (string, bool) {
-	localCmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
-	if out, err := localCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
-		return "", false
-	}
-	globalCmd := exec.Command("git", "-C", dir, "config", "--global", "--get", "core.hooksPath")
-	out, err := globalCmd.Output()
+// LocalHooksPath returns the local core.hooksPath if set in repository config.
+func LocalHooksPath(dir string) (string, bool) {
+	cmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false
 	}
@@ -55,6 +51,29 @@ func GlobalHooksPath(dir string) (string, bool) {
 		return "", false
 	}
 	return p, true
+}
+
+// GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally).
+func GlobalHooksPath(dir string) (string, bool) {
+	localCmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
+	if out, err := localCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return "", false
+	}
+	globalCmd := exec.Command("git", "-C", dir, "config", "--global", "--get", "core.hooksPath")
+	if out, err := globalCmd.Output(); err == nil {
+		p := strings.TrimSpace(string(out))
+		if p != "" {
+			return p, true
+		}
+	}
+	systemCmd := exec.Command("git", "-C", dir, "config", "--system", "--get", "core.hooksPath")
+	if out, err := systemCmd.Output(); err == nil {
+		p := strings.TrimSpace(string(out))
+		if p != "" {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 // StagedFiles lists staged file paths (A, C, M, R, T), explicitly skipping git submodules (mode 160000).

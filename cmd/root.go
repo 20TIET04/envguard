@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/20TIET04/envguard/internal/sanitize"
 	"github.com/spf13/cobra"
 )
 
@@ -52,11 +53,11 @@ func Run() int {
 	var exitErr *ExitError
 	if errors.As(err, &exitErr) {
 		if !exitErr.Silent && exitErr.Err != nil {
-			fmt.Fprintln(os.Stderr, exitErr.Err)
+			fmt.Fprintln(os.Stderr, sanitize.TerminalText(exitErr.Err.Error()))
 		}
 		return exitErr.Code
 	}
-	fmt.Fprintln(os.Stderr, err)
+	fmt.Fprintln(os.Stderr, sanitize.TerminalText(err.Error()))
 	return ExitCodeError
 }
 

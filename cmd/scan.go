@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/20TIET04/envguard/internal/output"
+	"github.com/20TIET04/envguard/internal/sanitize"
 	"github.com/20TIET04/envguard/internal/scanner"
 	"github.com/spf13/cobra"
 )
@@ -93,7 +94,7 @@ var scanCmd = &cobra.Command{
 			if err := scanner.WriteBaseline(writeBaseline, findings); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "✓ Wrote baseline with %d finding(s) to %s\n", len(findings), writeBaseline)
+			fmt.Fprintf(cmd.ErrOrStderr(), "✓ Wrote baseline with %d finding(s) to %s\n", len(findings), sanitize.TerminalText(writeBaseline))
 			return nil
 		}
 

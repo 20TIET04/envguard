@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
+	"github.com/20TIET04/envguard/internal/sanitize"
 	"github.com/spf13/cobra"
 )
 
@@ -48,11 +49,38 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return fmt.Errorf("current directory is not a git repository (run 'git init' first)")
 	}
 
+	repoRoot, err := gitutil.RepoRoot(repoDir)
+	if err != nil {
+		return err
+	}
+
+	if localHooks, hasLocal := gitutil.LocalHooksPath(repoDir); hasLocal {
+		cleanLocal := filepath.Clean(localHooks)
+		escapes := false
+		if !filepath.IsAbs(cleanLocal) {
+			if cleanLocal == ".." || strings.HasPrefix(cleanLocal, ".."+string(filepath.Separator)) || strings.HasPrefix(cleanLocal, "../") {
+				escapes = true
+			} else {
+				resolved := filepath.Join(repoRoot, cleanLocal)
+				rel, err := filepath.Rel(repoRoot, resolved)
+				if err != nil || strings.HasPrefix(rel, "..") {
+					escapes = true
+				}
+			}
+		}
+		if escapes {
+			if !opts.allowGlobal {
+				return fmt.Errorf("refusing to install hook into relative core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
+			}
+			fmt.Fprintf(errOut, "warning: local core.hooksPath %q points outside repository root\n", sanitize.TerminalText(localHooks))
+		}
+	}
+
 	if globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir); isGlobal {
 		if !opts.allowGlobal {
 			return fmt.Errorf("refusing to install hook into global core.hooksPath %q (this would affect all Git repositories on this machine); pass --allow-global to override, or configure a local hooks path with: git config --local core.hooksPath .git/hooks", globalHooks)
 		}
-		fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", globalHooks)
+		fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", sanitize.TerminalText(globalHooks))
 		fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
 	}
 
@@ -91,10 +119,10 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 				if err := writeHookAtomically(hooksDir, hookPath, existing); err != nil {
 					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
 				}
-				fmt.Fprintf(out, "! envguard pre-commit hook at %s was not executable; restored permissions (0755)\n", hookPath)
+				fmt.Fprintf(out, "! envguard pre-commit hook at %s was not executable; restored permissions (0755)\n", sanitize.TerminalText(hookPath))
 				return nil
 			}
-			fmt.Fprintf(out, "✓ envguard pre-commit hook is already installed at %s\n", hookPath)
+			fmt.Fprintf(out, "✓ envguard pre-commit hook is already installed at %s\n", sanitize.TerminalText(hookPath))
 			return nil
 		}
 
@@ -109,7 +137,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		if backupErr != nil {
 			return backupErr
 		}
-		fmt.Fprintf(out, "Backed up existing pre-commit hook to %s\n", backupPath)
+		fmt.Fprintf(out, "Backed up existing pre-commit hook to %s\n", sanitize.TerminalText(backupPath))
 	} else if !os.IsNotExist(statErr) {
 		return fmt.Errorf("failed to inspect existing pre-commit hook: %w", statErr)
 	}
@@ -133,7 +161,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
-	fmt.Fprintf(out, "✓ Installed envguard pre-commit hook at %s\n", hookPath)
+	fmt.Fprintf(out, "✓ Installed envguard pre-commit hook at %s\n", sanitize.TerminalText(hookPath))
 	return nil
 }
 
@@ -200,6 +228,9 @@ func rejectSymlinkHooksDir(hooksDir string) error {
 			return fmt.Errorf("failed to inspect hooks path component %s: %w", comp, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
+			if runtime.GOOS == "darwin" && (comp == "/tmp" || comp == "/var") {
+				continue
+			}
 			return fmt.Errorf("security error: refusing to use symlinked path component %s in hooks directory %s", comp, cleanHooks)
 		}
 		if !info.IsDir() {

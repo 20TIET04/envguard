@@ -2,6 +2,33 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.5] - 2026-12-27
+
+### Security Fixes & DoS Hardening
+- **YAML Complexity Limit Fail-Closed & Fallback (R3-1):**
+  - Added explicit `truncated` tracking to `yamlParseState` in `CheckDockerComposeReaderWithOptions`.
+  - When YAML recursion depth exceeds `32` or the shared node budget (`10,000`) is exhausted, the scanner breaks out immediately, emits finding `SCAN-YAML-LIMIT-EXCEEDED` (`SeverityHigh`), prints a sanitized warning to `stderr`, and runs the safe linear O(N) line-based scanner `checkDockerComposeLineFallback` while deduplicating by `(rule_id, line)`.
+- **Unified Oversized File & Polyglot Binary Detection (R3-2):**
+  - Unified oversized file (>5 MiB) handling across all four scan modes (single-file, directory walk, `--staged`, `--history`) via `shouldSkipOversizedBinary(relPath, sample)`.
+  - A file exceeding 5 MiB is only skipped as binary if `isBin && !isTextExtensionPath(relPath) && !hasShebangPrefix(sample)`. Text-extension and shebang files exceeding 5 MiB with binary signatures or NUL padding emit `SCAN-FILE-TOO-LARGE` (`rc=1`), while genuine binaries (`.png`, `.jpg`, `.bin`) continue to be skipped cleanly (`rc=0`).
+- **Expanded Text File Detection & NUL-Split Secret Scanning (R3-3):**
+  - Expanded `isTextExtensionPath` to include `build.gradle`, `.gradle`, `.npmrc`, `.netrc`, `.pypirc`, `.tfstate` (`terraform.tfstate`), `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.j2`, `.jinja2`, `.bak`, `.nix`, `.dist`, and added `hasShebangPrefix` to recognize extensionless executable text scripts (`#!`).
+  - Added a secondary NUL-stripped scan pass for text files containing `\x00` bytes to detect secrets split by smuggled NUL bytes without false positives or duplicates.
+  - Switched `parseEnvKeys` to `prepareTextContentForPath` so NUL-padded `.env` files are correctly parsed for `HYGIENE-ENV-DRIFT`.
+- **Shared Terminal Text Sanitization (R3-4):**
+  - Extracted terminal sanitization to `internal/sanitize/sanitize.go` and applied it across `stdout` (printers), `stderr` (`warnf`), CLI error outputs, and `init` path warnings to prevent ANSI escape sequence and terminal injection attacks.
+- **Docker Compose Wildcard IP & Port Expansion Hardening (R3-5):**
+  - Updated `isWildcardHostIP` to use `net.ParseIP` and `ip.IsUnspecified()` (while preserving `*`) to detect `[::0]`, `[0:0:0:0:0:0:0:0]`, `[::ffff:0.0.0.0]`, and `${BIND_IP:-::0}`.
+  - Added `expandComposeVarDefaults` to resolve `${VAR:-default}` / `${VAR-default}` in compose port specifications prior to splitting, strictly bounded by at most 5 expansion passes and 1024 bytes to neutralize exponential expansion bombs.
+- **Init & Hook Hardening (R3-6):**
+  - Updated `gitutil.GlobalHooksPath` to check `--system` config level (respecting `GIT_CONFIG_SYSTEM` and gracefully ignoring missing system config).
+  - Updated `envguard init` to reject relative local `core.hooksPath` escaping the repository root with exit code `2` unless `--allow-global` is supplied.
+  - Allowed standard macOS symlinks `/tmp -> /private/tmp` and `/var -> /private/var` on `runtime.GOOS == "darwin"` without weakening symlink component checks.
+  - Handled unclosed quotes in `.env` variable assignments (e.g. `DEBUG="true`) so unclosed quote values are accurately inspected.
+- **CI / Release Pipeline Hardening (R3-6):**
+  - Pinned `go-version: '1.24.x'` in `.github/workflows/release.yml` and `action.yml`.
+  - Added `staticcheck@2025.1.1` and `-trimpath` to `release.yml`, and stripped the `v` prefix when injecting `cmd.Version` (`${GITHUB_REF_NAME#v}`).
+
 ## [v1.6.4] - 2026-12-27
 
 ### Security Fixes & DoS Hardening

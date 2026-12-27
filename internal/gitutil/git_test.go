@@ -251,3 +251,33 @@ func TestTrackedFilesAndIgnoredFilesNoIndex(t *testing.T) {
 		t.Fatalf("unexpected TrackedFiles result: %v", tracked)
 	}
 }
+
+func TestGlobalHooksPathSystemLevel(t *testing.T) {
+	repo := initTestRepo(t)
+	sysConfigDir := t.TempDir()
+	sysConfigFile := filepath.Join(sysConfigDir, "gitconfig")
+	if err := os.WriteFile(sysConfigFile, []byte("[core]\n\thooksPath = /etc/git-hooks\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GIT_CONFIG_SYSTEM", sysConfigFile)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "nonexistent"))
+
+	p, ok := GlobalHooksPath(repo)
+	if !ok || p != "/etc/git-hooks" {
+		t.Fatalf("expected GlobalHooksPath to find system hooks /etc/git-hooks, got %q, ok=%v", p, ok)
+	}
+
+	// When local core.hooksPath is set, it overrides system
+	runGit(t, repo, "config", "--local", "core.hooksPath", ".git/hooks")
+	if _, ok := GlobalHooksPath(repo); ok {
+		t.Fatalf("expected GlobalHooksPath to return false when local hooksPath is set")
+	}
+
+	// When system config file is missing, it should cleanly return false without error
+	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(t.TempDir(), "missing-system-config"))
+	repo2 := initTestRepo(t)
+	if p, ok := GlobalHooksPath(repo2); ok {
+		t.Fatalf("expected ok=false for missing system config, got %q", p)
+	}
+}

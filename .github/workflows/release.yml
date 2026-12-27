@@ -18,36 +18,42 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: stable
+          go-version: '1.24.x'
 
       - name: Vet and test
         run: |
           go vet ./...
           go test -race -v ./...
 
+      - name: Run staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
       - name: Build release binaries
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME}"
-          LDFLAGS="-s -w -X github.com/20TIET04/envguard/cmd.Version=${VERSION}"
+          APP_VERSION="${GITHUB_REF_NAME#v}"
+          LDFLAGS="-s -w -X github.com/20TIET04/envguard/cmd.Version=${APP_VERSION}"
 
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_linux_amd64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_linux_arm64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_darwin_amd64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard .
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard .
           tar -czf "dist/envguard_${VERSION}_darwin_arm64.tar.gz" -C dist envguard
           rm dist/envguard
 
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="${LDFLAGS}" -o dist/envguard.exe .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard.exe .
           (cd dist && zip -q "envguard_${VERSION}_windows_amd64.zip" envguard.exe)
           rm dist/envguard.exe
 
