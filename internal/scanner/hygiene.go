@@ -318,12 +318,17 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 		return checkDockerComposeLineFallback(lines, displayPath, opts), nil
 	}
 
+	type ruleLineKey struct {
+		ruleID string
+		line   int
+	}
 	type findingKey struct {
 		line   int
 		ruleID string
 		match  string
 	}
 	seen := make(map[findingKey]bool)
+	seenRuleLine := make(map[ruleLineKey]bool)
 	var findings []Finding
 	emit := func(f Finding) {
 		k := findingKey{line: f.Line, ruleID: f.RuleID, match: f.Match}
@@ -331,13 +336,15 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 			return
 		}
 		seen[k] = true
+		seenRuleLine[ruleLineKey{ruleID: f.RuleID, line: f.Line}] = true
 		findings = append(findings, f)
 	}
 
 	state := newYAMLParseState()
 
 	for _, doc := range docs {
-		if state.budget <= 0 {
+		if state.truncated || state.budget <= 0 {
+			state.truncated = true
 			break
 		}
 		root := doc
@@ -363,7 +370,8 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 
 		if servicesNode != nil && servicesNode.Kind == yaml.MappingNode {
 			for _, svcEntry := range yamlMappingEntries(servicesNode, state, 0) {
-				if state.budget <= 0 {
+				if state.truncated || state.budget <= 0 {
+					state.truncated = true
 					break
 				}
 				svcNode := resolveYAMLAlias(svcEntry.val)
@@ -376,7 +384,8 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 
 		// Compose v1 fallback: services declared at top-level mapping.
 		for _, e := range rootEntries {
-			if state.budget <= 0 {
+			if state.truncated || state.budget <= 0 {
+				state.truncated = true
 				break
 			}
 			name := strings.ToLower(strings.TrimSpace(e.key.Value))
@@ -394,6 +403,26 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 		}
 	}
 
+	if state.truncated || state.budget <= 0 {
+		warnf("YAML complexity limit exceeded in %s; falling back to line scanner", displayPath)
+		emit(Finding{
+			File:        displayPath,
+			Line:        1,
+			RuleID:      "SCAN-YAML-LIMIT-EXCEEDED",
+			Description: "YAML document complexity exceeded node budget or depth limit; fallback scanner engaged",
+			Match:       "YAML complexity limit exceeded",
+			Severity:    SeverityHigh,
+			FixHint:     "Simplify YAML aliases, anchors, or merge keys in this docker-compose file.",
+		})
+		fallbackFindings := checkDockerComposeLineFallback(lines, displayPath, opts)
+		for _, f := range fallbackFindings {
+			if seenRuleLine[ruleLineKey{ruleID: f.RuleID, line: f.Line}] {
+				continue
+			}
+			emit(f)
+		}
+	}
+
 	return findings, nil
 }
 
@@ -406,6 +435,7 @@ type yamlParseState struct {
 	memo       map[*yaml.Node][]yamlMapEntry
 	inProgress map[*yaml.Node]bool
 	budget     int
+	truncated  bool
 }
 
 func newYAMLParseState() *yamlParseState {
@@ -421,6 +451,7 @@ func (s *yamlParseState) consume() bool {
 		return true
 	}
 	if s.budget <= 0 {
+		s.truncated = true
 		return false
 	}
 	s.budget--
@@ -452,7 +483,11 @@ func yamlMappingEntries(m *yaml.Node, state *yamlParseState, depth int) []yamlMa
 	if cached, ok := state.memo[m]; ok {
 		return cached
 	}
-	if state.inProgress[m] || depth > maxYAMLDepth || !state.consume() {
+	if depth > maxYAMLDepth {
+		state.truncated = true
+		return nil
+	}
+	if state.inProgress[m] || !state.consume() {
 		return nil
 	}
 	state.inProgress[m] = true
@@ -502,10 +537,13 @@ func yamlMappingEntries(m *yaml.Node, state *yamlParseState, depth int) []yamlMa
 	if len(mergeSources) > 0 {
 		seenMerged := make(map[string]bool)
 		for _, src := range mergeSources {
-			if state.budget <= 0 {
+			if !state.consume() {
 				break
 			}
 			for _, me := range yamlMappingEntries(src, state, depth+1) {
+				if !state.consume() {
+					break
+				}
 				if explicitKeys[me.key.Value] || seenMerged[me.key.Value] {
 					continue
 				}
@@ -655,7 +693,7 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 	}
 
 	for _, entry := range yamlMappingEntries(svcNode, state, 0) {
-		if state != nil && state.budget <= 0 {
+		if !state.consume() {
 			break
 		}
 		keyName := strings.ToLower(strings.TrimSpace(entry.key.Value))
@@ -1026,7 +1064,16 @@ func inspectComposeGenericScalars(
 	depth int,
 	extraComments ...*yaml.Node,
 ) {
-	if resolved == nil || depth > maxYAMLDepth || !state.consume() {
+	if resolved == nil {
+		return
+	}
+	if depth > maxYAMLDepth {
+		if state != nil {
+			state.truncated = true
+		}
+		return
+	}
+	if !state.consume() {
 		return
 	}
 	switch resolved.Kind {
@@ -1087,6 +1134,7 @@ func inspectComposeGenericScalars(
 		}
 		for _, item := range resolved.Content {
 			if state != nil && state.budget <= 0 {
+				state.truncated = true
 				break
 			}
 			if rItem := resolveYAMLAlias(item); rItem != nil {
@@ -1265,8 +1313,87 @@ func resolveComposeVarDefault(val string) string {
 	return s
 }
 
+// expandComposeVarDefaults expands ${VAR:-default} / ${VAR-default} expressions
+// prior to port splitting, strictly capped at 5 expansion rounds and 1024 bytes
+// to prevent denial-of-service / exponential expansion bombs.
+func expandComposeVarDefaults(spec string) string {
+	s := strings.TrimSpace(spec)
+	for round := 0; round < 5; round++ {
+		if len(s) > 1024 {
+			return s[:1024]
+		}
+		if !strings.Contains(s, "${") {
+			break
+		}
+		var buf strings.Builder
+		buf.Grow(len(s))
+		changed := false
+		i := 0
+		for i < len(s) {
+			if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+				closeIdx := -1
+				nested := false
+				for j := i + 2; j < len(s); j++ {
+					if s[j] == '$' && j+1 < len(s) && s[j+1] == '{' {
+						nested = true
+						break
+					}
+					if s[j] == '}' {
+						closeIdx = j
+						break
+					}
+				}
+				if closeIdx != -1 && !nested {
+					inner := s[i+2 : closeIdx]
+					idx := 0
+					for idx < len(inner) && (inner[idx] == '_' || (inner[idx] >= 'A' && inner[idx] <= 'Z') || (inner[idx] >= 'a' && inner[idx] <= 'z') || (idx > 0 && inner[idx] >= '0' && inner[idx] <= '9')) {
+						idx++
+					}
+					if idx > 0 && idx < len(inner) {
+						rest := inner[idx:]
+						var def string
+						hasDef := false
+						if strings.HasPrefix(rest, ":-") {
+							def = rest[2:]
+							hasDef = true
+						} else if strings.HasPrefix(rest, "-") {
+							def = rest[1:]
+							hasDef = true
+						}
+						if hasDef {
+							if ip := net.ParseIP(def); ip != nil && strings.Contains(def, ":") && !strings.HasPrefix(def, "[") {
+								def = "[" + def + "]"
+							}
+							buf.WriteString(def)
+							i = closeIdx + 1
+							changed = true
+							if buf.Len() > 1024 {
+								return buf.String()[:1024]
+							}
+							continue
+						}
+					}
+				}
+			}
+			buf.WriteByte(s[i])
+			i++
+		}
+		s = buf.String()
+		if !changed {
+			break
+		}
+	}
+	if len(s) > 1024 {
+		return s[:1024]
+	}
+	return s
+}
+
 func parseComposeShortPort(spec string) (hostIP, published, target string) {
 	s := strings.TrimSpace(spec)
+	s = strings.Trim(s, "\"'")
+	s = expandComposeVarDefaults(s)
+	s = strings.Trim(s, "\"'")
 	if slash := strings.LastIndexByte(s, '/'); slash != -1 {
 		proto := strings.ToLower(s[slash+1:])
 		if proto == "tcp" || proto == "udp" || proto == "sctp" {
@@ -1324,8 +1451,15 @@ func isLoopbackHostIP(hostIP string) bool {
 }
 
 func isWildcardHostIP(hostIP string) bool {
-	ipStr := strings.Trim(strings.TrimSpace(hostIP), "[]")
-	return ipStr == "0.0.0.0" || ipStr == "::" || ipStr == "*"
+	resolved := resolveComposeVarDefault(hostIP)
+	ipStr := strings.Trim(strings.TrimSpace(resolved), "[]")
+	if ipStr == "*" {
+		return true
+	}
+	if ip := net.ParseIP(ipStr); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
 }
 
 func containsSensitivePort(portSpec string) bool {
@@ -1514,8 +1648,8 @@ func parseEnvKeys(p string) map[string]bool {
 		}
 		return keys
 	}
-	text, isBin := prepareTextContent(data)
-	if isBin {
+	text, skip := prepareTextContentForPath(data, p)
+	if skip {
 		return keys
 	}
 
@@ -1739,6 +1873,10 @@ func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
 			if after == "" || strings.HasPrefix(after, "#") {
 				return key, strings.TrimSpace(valPart[1:end]), true
 			}
+		} else {
+			// Unclosed quote, e.g. DEBUG="true or DEBUG='true.
+			// Strip the opening quote so the value is still extracted.
+			valPart = valPart[1:]
 		}
 	}
 

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
+	"github.com/20TIET04/envguard/internal/sanitize"
 )
 
 var alwaysIgnoredDirs = map[string]bool{
@@ -63,7 +64,8 @@ type fileEntry struct {
 
 func warnf(format string, args ...any) {
 	if WarningWriter != nil {
-		fmt.Fprintf(WarningWriter, "warning: "+format+"\n", args...)
+		msg := fmt.Sprintf(format, args...)
+		fmt.Fprintf(WarningWriter, "warning: %s\n", sanitize.TerminalText(msg))
 	}
 }
 
@@ -113,20 +115,27 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func isOversizedBinaryFile(fullPath string) (bool, error) {
-	f, err := os.Open(fullPath)
+func readFileSample(path string, maxLen int) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer f.Close()
 
-	buf := make([]byte, 4096)
+	buf := make([]byte, maxLen)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return false, err
+		return nil, err
 	}
-	_, isBin := prepareTextContent(buf[:n])
-	return isBin, nil
+	return buf[:n], nil
+}
+
+func shouldSkipOversizedBinary(relPath string, sample []byte) bool {
+	_, isBin := prepareTextContent(sample)
+	if !isBin {
+		return false
+	}
+	return !isTextExtensionPath(relPath) && !hasShebangPrefix(sample)
 }
 
 func oversizedFileFinding(relPath string, size int64) Finding {
@@ -139,6 +148,88 @@ func oversizedFileFinding(relPath string, size int64) Finding {
 		Severity:    SeverityHigh,
 		FixHint:     "Review this large text file for secrets, split it, or add it explicitly to .envguardignore if safe.",
 	}
+}
+
+func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts ScanOptions, checkEnvFlags bool) ([]Finding, error) {
+	text, skip := prepareTextContentForPath(content, relPath)
+	if skip {
+		return nil, nil
+	}
+
+	var findings []Finding
+	var scanErrs []error
+
+	if checkEnvFlags && IsSensitiveEnvFile(relPath) {
+		envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
+		findings = append(findings, envFindings...)
+		if envErr != nil {
+			scanErrs = append(scanErrs, envErr)
+		}
+	}
+	if IsDockerComposeFile(relPath) {
+		dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), relPath, opts)
+		findings = append(findings, dcFindings...)
+		if dcErr != nil {
+			scanErrs = append(scanErrs, dcErr)
+		}
+	}
+	fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), relPath, rules, opts)
+	findings = append(findings, fileFindings...)
+	if fErr != nil {
+		scanErrs = append(scanErrs, fErr)
+	}
+
+	// Secondary NUL-stripped scan pass for text files that actually contain NUL bytes
+	// to detect secrets split by smuggled NUL characters.
+	if bytes.IndexByte(content, 0x00) != -1 && (isTextExtensionPath(relPath) || hasShebangPrefix(content)) {
+		contentNoNUL := bytes.ReplaceAll(content, []byte{0}, nil)
+		textNoNUL, skipNoNUL := prepareTextContentForPathSilent(contentNoNUL, relPath)
+		if !skipNoNUL {
+			type findingKey struct {
+				ruleID string
+				line   int
+				match  string
+			}
+			seen := make(map[findingKey]bool, len(findings))
+			for _, f := range findings {
+				seen[findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}] = true
+			}
+
+			if checkEnvFlags && IsSensitiveEnvFile(relPath) {
+				if envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts); envErr == nil {
+					for _, f := range envFindings {
+						k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
+						if !seen[k] {
+							seen[k] = true
+							findings = append(findings, f)
+						}
+					}
+				}
+			}
+			if IsDockerComposeFile(relPath) {
+				if dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts); dcErr == nil {
+					for _, f := range dcFindings {
+						k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
+						if !seen[k] {
+							seen[k] = true
+							findings = append(findings, f)
+						}
+					}
+				}
+			}
+			if fileFindingsNoNUL, fErr2 := scanReaderWithOptions(bytes.NewReader(textNoNUL), relPath, rules, opts); fErr2 == nil {
+				for _, f := range fileFindingsNoNUL {
+					k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
+					if !seen[k] {
+						seen[k] = true
+						findings = append(findings, f)
+					}
+				}
+			}
+		}
+	}
+
+	return findings, errors.Join(scanErrs...)
 }
 
 func ScanDir(root string) ([]Finding, error) {
@@ -165,11 +256,11 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return nil, nil
 		}
 		if rootInfo.Size() > maxFileSizeBytes {
-			isBin, binErr := isOversizedBinaryFile(cleanRoot)
+			sample, binErr := readFileSample(cleanRoot, 4096)
 			if binErr != nil {
 				return nil, fmt.Errorf("failed to inspect %s: %w", displayName, binErr)
 			}
-			if isBin {
+			if shouldSkipOversizedBinary(displayName, sample) {
 				return nil, nil
 			}
 			warnf("skipping %s (%d bytes exceeds %d byte limit)", displayName, rootInfo.Size(), maxFileSizeBytes)
@@ -185,33 +276,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return nil, fmt.Errorf("failed to read %s: %w", displayName, readErr)
 		}
 
-		text, skip := prepareTextContentForPath(content, displayName)
-		if skip {
-			return nil, nil
-		}
-
-		var findings []Finding
-		var scanErrs []error
-		if IsSensitiveEnvFile(displayName) {
-			envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), displayName, opts)
-			findings = append(findings, envFindings...)
-			if envErr != nil {
-				scanErrs = append(scanErrs, envErr)
-			}
-		}
-		if IsDockerComposeFile(displayName) {
-			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), displayName, opts)
-			findings = append(findings, dcFindings...)
-			if dcErr != nil {
-				scanErrs = append(scanErrs, dcErr)
-			}
-		}
-		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), displayName, rules, opts)
-		findings = append(findings, fileFindings...)
-		if fErr != nil {
-			scanErrs = append(scanErrs, fErr)
-		}
-		return findings, errors.Join(scanErrs...)
+		return scanFileContentWithRules(content, displayName, rules, opts, IsSensitiveEnvFile(displayName))
 	}
 
 	matcher := &IgnoreMatcher{}
@@ -298,12 +363,12 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if e.size > maxFileSizeBytes {
-			isBin, err := isOversizedBinaryFile(e.fullPath)
-			if err != nil {
-				scanErrs = append(scanErrs, fmt.Errorf("failed to inspect %s: %w", e.relPath, err))
+			sample, sErr := readFileSample(e.fullPath, 4096)
+			if sErr != nil {
+				scanErrs = append(scanErrs, fmt.Errorf("failed to inspect %s: %w", e.relPath, sErr))
 				continue
 			}
-			if isBin {
+			if shouldSkipOversizedBinary(e.relPath, sample) {
 				continue
 			}
 			warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
@@ -325,20 +390,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			continue
 		}
 
-		text, skip := prepareTextContentForPath(content, e.relPath)
-		if skip {
-			continue
-		}
-
-		if IsDockerComposeFile(e.relPath) {
-			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), e.relPath, opts)
-			findings = append(findings, dcFindings...)
-			if dcErr != nil {
-				scanErrs = append(scanErrs, dcErr)
-			}
-		}
-
-		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), e.relPath, rules, opts)
+		fileFindings, fErr := scanFileContentWithRules(content, e.relPath, rules, opts, false)
 		findings = append(findings, fileFindings...)
 		if fErr != nil {
 			scanErrs = append(scanErrs, fErr)
@@ -409,7 +461,7 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 				scanErrs = append(scanErrs, err)
 				continue
 			}
-			if _, isBin := prepareTextContent(sample); isBin {
+			if shouldSkipOversizedBinary(relPath, sample) {
 				continue
 			}
 			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, size, maxFileSizeBytes)
@@ -426,28 +478,7 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 			continue
 		}
 
-		text, skip := prepareTextContentForPath(content, relPath)
-		if skip {
-			continue
-		}
-
-		if isSensitiveEnv {
-			envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
-			findings = append(findings, envFindings...)
-			if envErr != nil {
-				scanErrs = append(scanErrs, envErr)
-			}
-		}
-
-		if IsDockerComposeFile(relPath) {
-			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), relPath, opts)
-			findings = append(findings, dcFindings...)
-			if dcErr != nil {
-				scanErrs = append(scanErrs, dcErr)
-			}
-		}
-
-		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), relPath, rules, opts)
+		fileFindings, fErr := scanFileContentWithRules(content, relPath, rules, opts, isSensitiveEnv)
 		findings = append(findings, fileFindings...)
 		if fErr != nil {
 			scanErrs = append(scanErrs, fErr)
@@ -1385,6 +1416,16 @@ var textFileExtensions = map[string]bool{
 	".csv":        true,
 	".tsv":        true,
 	".log":        true,
+	".gradle":     true,
+	".tfstate":    true,
+	".j2":         true,
+	".jinja2":     true,
+	".bak":        true,
+	".nix":        true,
+	".dist":       true,
+	".npmrc":      true,
+	".netrc":      true,
+	".pypirc":     true,
 }
 
 func isTextExtensionPath(relPath string) bool {
@@ -1394,10 +1435,21 @@ func isTextExtensionPath(relPath string) bool {
 		return true
 	}
 	switch base {
-	case "makefile", "gnumakefile", "jenkinsfile", "vagrantfile", "procfile", "gemfile", "rakefile":
+	case "makefile", "gnumakefile", "jenkinsfile", "vagrantfile", "procfile", "gemfile", "rakefile",
+		"build.gradle", ".npmrc", ".netrc", ".pypirc", "terraform.tfstate",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
 		return true
 	}
 	return textFileExtensions[ext]
+}
+
+// hasShebangPrefix checks if the content begins with "#!" after ignoring any leading NUL bytes.
+func hasShebangPrefix(sample []byte) bool {
+	i := 0
+	for i < len(sample) && sample[i] == 0x00 {
+		i++
+	}
+	return bytes.HasPrefix(sample[i:], []byte("#!"))
 }
 
 // extractPrintableText strips NUL bytes and non-printable binary sequences from
@@ -1458,12 +1510,23 @@ func extractPrintableText(data []byte) []byte {
 	return out.Bytes()
 }
 
+func prepareTextContentForPathSilent(data []byte, relPath string) ([]byte, bool) {
+	text, isBin := prepareTextContent(data)
+	if !isBin {
+		return text, false
+	}
+	if !isTextExtensionPath(relPath) && !hasShebangPrefix(data) {
+		return nil, true
+	}
+	return extractPrintableText(data), false
+}
+
 func prepareTextContentForPath(data []byte, relPath string) ([]byte, bool) {
 	text, isBin := prepareTextContent(data)
 	if !isBin {
 		return text, false
 	}
-	if !isTextExtensionPath(relPath) {
+	if !isTextExtensionPath(relPath) && !hasShebangPrefix(data) {
 		return nil, true
 	}
 	warnf("binary/NUL bytes detected in text-extension file %s; scanning extracted printable text", relPath)
