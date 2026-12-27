@@ -134,8 +134,15 @@ func TestInitWarnsWhenCoreHooksPathIsGlobal(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 
 	var out, errOut bytes.Buffer
-	if err := installPreCommitHook(repo, false, &out, &errOut); err != nil {
-		t.Fatalf("installPreCommitHook failed: %v", err)
+	err := installPreCommitHook(repo, false, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--allow-global") {
+		t.Fatalf("expected default refusal mentioning --allow-global, got %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := installPreCommitHookWithOptions(repo, initOptions{allowGlobal: true}, &out, &errOut); err != nil {
+		t.Fatalf("installPreCommitHookWithOptions(--allow-global) failed: %v", err)
 	}
 	if !strings.Contains(errOut.String(), "global core.hooksPath") {
 		t.Fatalf("expected warning about global core.hooksPath, got %q", errOut.String())

@@ -40,10 +40,11 @@ type sarifRule struct {
 }
 
 type sarifResult struct {
-	RuleID    string          `json:"ruleId"`
-	Level     string          `json:"level"`
-	Message   sarifMessage    `json:"message"`
-	Locations []sarifLocation `json:"locations"`
+	RuleID              string            `json:"ruleId"`
+	Level               string            `json:"level"`
+	Message             sarifMessage      `json:"message"`
+	Locations           []sarifLocation   `json:"locations"`
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
 }
 
 type sarifMessage struct {
@@ -135,6 +136,9 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 			Level:     severityToSARIFLevel(f.Severity),
 			Message:   sarifMessage{Text: msg},
 			Locations: []sarifLocation{{PhysicalLocation: loc}},
+			PartialFingerprints: map[string]string{
+				"primaryLocationLineHash": scanner.FindingFingerprint(f),
+			},
 		})
 	}
 

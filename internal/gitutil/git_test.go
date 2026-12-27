@@ -142,3 +142,112 @@ func TestStagedFileSizeAndBoundedSample(t *testing.T) {
 		t.Error("expected error from StagedFileSample for missing path")
 	}
 }
+
+func TestStagedColonPrefixedFilenameAndIndexLimit(t *testing.T) {
+	repo := initTestRepo(t)
+
+	content := []byte("colon-prefixed staged secret content\n")
+	for _, name := range []string{"0:secret.txt", "1:secret.txt", "2:secret.txt", "3:secret.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), content, 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, repo, "add", "--", name)
+
+		sz, err := StagedFileSize(repo, name)
+		if err != nil || sz != int64(len(content)) {
+			t.Fatalf("StagedFileSize(%q) = (%d, %v), want (%d, nil)", name, sz, err, len(content))
+		}
+		sample, err := StagedFileSample(repo, name, 16)
+		if err != nil || !bytes.Equal(sample, content[:16]) {
+			t.Fatalf("StagedFileSample(%q) = (%q, %v)", name, string(sample), err)
+		}
+		got, err := StagedFileContent(repo, name)
+		if err != nil || !bytes.Equal(got, content) {
+			t.Fatalf("StagedFileContent(%q) = (%q, %v)", name, string(got), err)
+		}
+		idxData, exists, err := IndexFileContent(repo, name)
+		if err != nil || !exists || !bytes.Equal(idxData, content) {
+			t.Fatalf("IndexFileContent(%q) = (len=%d, exists=%v, err=%v)", name, len(idxData), exists, err)
+		}
+	}
+
+	// Oversized index entry must be rejected by IndexFileContent before buffering content.
+	huge := bytes.Repeat([]byte("a"), maxIndexFileSizeBytes+1024)
+	if err := os.WriteFile(filepath.Join(repo, ".envguardignore"), huge, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".envguardignore")
+	if _, _, err := IndexFileContent(repo, ".envguardignore"); err == nil {
+		t.Fatalf("expected IndexFileContent to reject >5MB staged file")
+	}
+}
+
+func TestHistoryBlobsNULDelimitedSpecialPaths(t *testing.T) {
+	repo := initTestRepo(t)
+
+	tabDir := filepath.Join(repo, "svc\t1")
+	if err := os.MkdirAll(tabDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tabDir, ".env"), []byte("A=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tabDir, "docker-compose.yml"), []byte("services: {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "commit tabbed paths")
+
+	blobs, err := HistoryBlobs(repo, 0)
+	if err != nil {
+		t.Fatalf("HistoryBlobs failed: %v", err)
+	}
+	seen := make(map[string]bool)
+	for _, b := range blobs {
+		for _, p := range b.Paths {
+			seen[p.Path] = true
+		}
+	}
+	for _, want := range []string{"svc\t1/.env", "svc\t1/docker-compose.yml"} {
+		if !seen[want] {
+			t.Fatalf("expected unquoted history path %q in %v", want, seen)
+		}
+	}
+}
+
+func TestTrackedFilesAndIgnoredFilesNoIndex(t *testing.T) {
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".env\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("SECRET=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".gitignore")
+	runGit(t, repo, "add", "-f", ".env")
+	runGit(t, repo, "commit", "-m", "force track .env")
+
+	ignored, err := IgnoredFiles(repo, []string{".env"})
+	if err != nil {
+		t.Fatalf("IgnoredFiles failed: %v", err)
+	}
+	if ignored[".env"] {
+		t.Fatalf("expected IgnoredFiles to report false for tracked .env")
+	}
+
+	ignoredNoIndex, err := IgnoredFilesNoIndex(repo, []string{".env"})
+	if err != nil {
+		t.Fatalf("IgnoredFilesNoIndex failed: %v", err)
+	}
+	if !ignoredNoIndex[".env"] {
+		t.Fatalf("expected IgnoredFilesNoIndex to report true for .env listed in .gitignore")
+	}
+
+	tracked, err := TrackedFiles(repo, []string{".env", "missing.env"})
+	if err != nil {
+		t.Fatalf("TrackedFiles failed: %v", err)
+	}
+	if !tracked[".env"] || tracked["missing.env"] {
+		t.Fatalf("unexpected TrackedFiles result: %v", tracked)
+	}
+}

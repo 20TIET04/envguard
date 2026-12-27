@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -14,24 +15,44 @@ import (
 
 const managedHookBody = "# Installed by envguard\necho \"Running envguard pre-commit scan...\"\nenvguard scan --staged || exit 1"
 
-var forceInit bool
+var (
+	forceInit       bool
+	allowGlobalInit bool
+)
+
+type initOptions struct {
+	force          bool
+	allowGlobal    bool
+	fallbackBinary string
+	useCustomBin   bool
+}
 
 var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Install envguard as a Git pre-commit hook",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		return installPreCommitHook(".", forceInit, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		return installPreCommitHookWithOptions(".", initOptions{
+			force:       forceInit,
+			allowGlobal: allowGlobalInit,
+		}, cmd.OutOrStdout(), cmd.ErrOrStderr())
 	},
 }
 
 func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) error {
+	return installPreCommitHookWithOptions(repoDir, initOptions{force: force}, out, errOut)
+}
+
+func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errOut io.Writer) error {
 	if !gitutil.IsGitRepo(repoDir) {
 		return fmt.Errorf("current directory is not a git repository (run 'git init' first)")
 	}
 
 	if globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir); isGlobal {
-		fmt.Fprintf(errOut, "\033[33mwarning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\033[0m\n", globalHooks)
+		if !opts.allowGlobal {
+			return fmt.Errorf("refusing to install hook into global core.hooksPath %q (this would affect all Git repositories on this machine); pass --allow-global to override, or configure a local hooks path with: git config --local core.hooksPath .git/hooks", globalHooks)
+		}
+		fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", globalHooks)
 		fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
 	}
 
@@ -65,19 +86,19 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 			return fmt.Errorf("failed to read existing pre-commit hook: %w", readErr)
 		}
 
-		if !force && isEnvguardHookInstalled(string(existing)) {
+		if !opts.force && isEnvguardHookInstalled(string(existing)) {
 			if info.Mode().Perm()&0111 == 0 {
-				if err := os.Chmod(hookPath, 0755); err != nil {
+				if err := writeHookAtomically(hooksDir, hookPath, existing); err != nil {
 					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
 				}
-				fmt.Fprintf(out, "\033[33m! envguard pre-commit hook at %s was not executable; restored permissions (0755)\033[0m\n", hookPath)
+				fmt.Fprintf(out, "! envguard pre-commit hook at %s was not executable; restored permissions (0755)\n", hookPath)
 				return nil
 			}
-			fmt.Fprintf(out, "\033[32m✓ envguard pre-commit hook is already installed at %s\033[0m\n", hookPath)
+			fmt.Fprintf(out, "✓ envguard pre-commit hook is already installed at %s\n", hookPath)
 			return nil
 		}
 
-		if !force {
+		if !opts.force {
 			if strings.Contains(string(existing), "envguard") {
 				return fmt.Errorf("a custom pre-commit hook referencing envguard already exists at %s; verify it is executable and enforces non-zero exits or use --force to replace it", hookPath)
 			}
@@ -101,46 +122,179 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 		}
 	}
 
-	script := shebang + "\n" + managedHookBody + "\n"
+	fallbackBin := resolveCurrentEnvguardBinary()
+	if opts.useCustomBin {
+		fallbackBin = validateFallbackBinary(opts.fallbackBinary)
+	}
 
-	if err := os.WriteFile(hookPath, []byte(script), 0755); err != nil {
+	script := shebang + "\n" + buildManagedHookBody(fallbackBin) + "\n"
+
+	if err := writeHookAtomically(hooksDir, hookPath, []byte(script)); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "✓ Installed envguard pre-commit hook at %s\n", hookPath)
+	return nil
+}
+
+func writeHookAtomically(hooksDir, hookPath string, content []byte) error {
+	tmpFile, err := os.CreateTemp(hooksDir, ".pre-commit.envguard.*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary pre-commit hook: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("failed to write pre-commit hook: %w", err)
 	}
-	if err := os.Chmod(hookPath, 0755); err != nil {
+	if err := tmpFile.Chmod(0755); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("failed to set executable permissions on pre-commit hook: %w", err)
 	}
-
-	fmt.Fprintf(out, "\033[1m\033[32m✓ Installed envguard pre-commit hook at %s\033[0m\n", hookPath)
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary pre-commit hook: %w", err)
+	}
+	if err := os.Rename(tmpPath, hookPath); err != nil {
+		return fmt.Errorf("failed to install pre-commit hook atomically: %w", err)
+	}
+	cleanup = false
 	return nil
+}
+
+func pathAncestors(p string) []string {
+	clean := filepath.Clean(p)
+	if clean == "." || clean == string(filepath.Separator) {
+		return []string{clean}
+	}
+	var chain []string
+	cur := clean
+	for {
+		chain = append(chain, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
 }
 
 func rejectSymlinkHooksDir(hooksDir string) error {
 	cleanHooks := filepath.Clean(hooksDir)
-	parentDir := filepath.Dir(cleanHooks)
-	if filepath.Base(parentDir) == ".git" {
-		if parentInfo, err := os.Lstat(parentDir); err == nil {
-			if parentInfo.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("security error: refusing to use symlinked .git directory at %s", parentDir)
+	for _, comp := range pathAncestors(cleanHooks) {
+		info, err := os.Lstat(comp)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
 			}
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("failed to inspect .git directory %s: %w", parentDir, err)
+			return fmt.Errorf("failed to inspect hooks path component %s: %w", comp, err)
 		}
-	}
-
-	info, err := os.Lstat(cleanHooks)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("security error: refusing to use symlinked path component %s in hooks directory %s", comp, cleanHooks)
 		}
-		return fmt.Errorf("failed to inspect hooks directory %s: %w", cleanHooks, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: refusing to use symlinked hooks directory at %s", cleanHooks)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("security error: hooks path %s is not a directory", cleanHooks)
+		if !info.IsDir() {
+			return fmt.Errorf("security error: hooks path component %s is not a directory", comp)
+		}
 	}
 	return nil
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isValidSingleQuotedShellArg(q string) bool {
+	if len(q) < 2 || q[0] != '\'' || q[len(q)-1] != '\'' {
+		return false
+	}
+	inner := q[1 : len(q)-1]
+	if strings.ContainsAny(inner, "\r\n\x00") {
+		return false
+	}
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\'' {
+			if !strings.HasPrefix(inner[i:], `'\''`) {
+				return false
+			}
+			i += 3
+		}
+	}
+	return true
+}
+
+func validateFallbackBinary(p string) string {
+	if p == "" || strings.ContainsAny(p, "\r\n\x00") {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(clean))
+	if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+		return ""
+	}
+	info, err := os.Stat(clean)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
+		return ""
+	}
+	return clean
+}
+
+func resolveCurrentEnvguardBinary() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	return validateFallbackBinary(exe)
+}
+
+func buildManagedHookBodyFromQuoted(quotedBin string) string {
+	return strings.Join([]string{
+		"# Installed by envguard",
+		`ENVGUARD_BIN=""`,
+		"if command -v envguard >/dev/null 2>&1; then",
+		`  ENVGUARD_BIN="envguard"`,
+		"elif [ -x " + quotedBin + " ]; then",
+		"  ENVGUARD_BIN=" + quotedBin,
+		"else",
+		`  printf 'envguard: binary not found in PATH or at %s. Install envguard or add it to PATH.\n' ` + quotedBin + " >&2",
+		"  exit 1",
+		"fi",
+		`echo "Running envguard pre-commit scan..."`,
+		`"$ENVGUARD_BIN" scan --staged || exit 1`,
+	}, "\n")
+}
+
+func buildManagedHookBody(fallbackBin string) string {
+	if fallbackBin == "" {
+		return strings.Join([]string{
+			"# Installed by envguard",
+			"if ! command -v envguard >/dev/null 2>&1; then",
+			`  echo "envguard: binary not found in PATH. Install envguard or add it to PATH." >&2`,
+			"  exit 1",
+			"fi",
+			`echo "Running envguard pre-commit scan..."`,
+			"envguard scan --staged || exit 1",
+		}, "\n")
+	}
+	return buildManagedHookBodyFromQuoted(shellSingleQuote(fallbackBin))
 }
 
 func backupExistingHook(hookPath string, data []byte, perm os.FileMode) (string, error) {
@@ -166,7 +320,7 @@ func backupExistingHook(hookPath string, data []byte, perm os.FileMode) (string,
 	return backupPath, nil
 }
 
-// isEnvguardHookInstalled returns true only if the hook exactly matches the
+// isEnvguardHookInstalled returns true only if the hook exactly matches an
 // enforcing script generated by envguard (allowing any valid sh shebang).
 func isEnvguardHookInstalled(content string) bool {
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
@@ -179,10 +333,22 @@ func isEnvguardHookInstalled(content string) bool {
 	if !strings.HasPrefix(firstLine, "#!") {
 		return false
 	}
-	return normalized[idx+1:] == managedHookBody
+	body := normalized[idx+1:]
+	if body == managedHookBody || body == buildManagedHookBody("") {
+		return true
+	}
+	lines := strings.Split(body, "\n")
+	if len(lines) == 12 && strings.HasPrefix(lines[4], "elif [ -x ") && strings.HasSuffix(lines[4], " ]; then") {
+		quoted := strings.TrimSuffix(strings.TrimPrefix(lines[4], "elif [ -x "), " ]; then")
+		if isValidSingleQuotedShellArg(quoted) && body == buildManagedHookBodyFromQuoted(quoted) {
+			return true
+		}
+	}
+	return false
 }
 
 func init() {
 	initCmd.Flags().BoolVarP(&forceInit, "force", "f", false, "Overwrite an existing pre-commit hook")
+	initCmd.Flags().BoolVar(&allowGlobalInit, "allow-global", false, "Allow installing the pre-commit hook into a global core.hooksPath directory")
 	rootCmd.AddCommand(initCmd)
 }

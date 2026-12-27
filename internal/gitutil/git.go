@@ -109,10 +109,12 @@ func StagedFiles(repoRoot string) ([]string, error) {
 	return files, nil
 }
 
+const maxIndexFileSizeBytes = 5 << 20
+
 // StagedFileSize returns the uncompressed blob size in bytes for a staged file
 // in the Git index without loading its content into memory.
 func StagedFileSize(repoRoot, relPath string) (int64, error) {
-	spec := ":" + filepath.ToSlash(relPath)
+	spec := ":0:" + filepath.ToSlash(relPath)
 	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "-s", spec)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -133,7 +135,7 @@ func StagedFileSample(repoRoot, relPath string, maxBytes int64) ([]byte, error) 
 	if maxBytes <= 0 {
 		return nil, nil
 	}
-	spec := ":" + filepath.ToSlash(relPath)
+	spec := ":0:" + filepath.ToSlash(relPath)
 	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "blob", spec)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -175,7 +177,7 @@ func StagedFileSample(repoRoot, relPath string, maxBytes int64) ([]byte, error) 
 }
 
 func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
-	cmd := exec.Command("git", "-C", repoRoot, "show", ":"+filepath.ToSlash(relPath))
+	cmd := exec.Command("git", "-C", repoRoot, "show", ":0:"+filepath.ToSlash(relPath))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -188,7 +190,7 @@ func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
 // IndexFileContent reads relPath from the Git index (stage 0) if present.
 // Returns (nil, false, nil) when the file is not tracked or staged in the index.
 func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
-	spec := ":" + filepath.ToSlash(relPath)
+	spec := ":0:" + filepath.ToSlash(relPath)
 	check := exec.Command("git", "-C", repoRoot, "cat-file", "-e", spec)
 	if err := check.Run(); err != nil {
 		var exitErr *exec.ExitError
@@ -196,6 +198,13 @@ func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("failed to check index entry %s: %w", relPath, err)
+	}
+	size, err := StagedFileSize(repoRoot, relPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if size > maxIndexFileSizeBytes {
+		return nil, true, fmt.Errorf("staged index file %s (%d bytes) exceeds %d byte limit", relPath, size, maxIndexFileSizeBytes)
 	}
 	data, err := StagedFileContent(repoRoot, relPath)
 	if err != nil {
@@ -205,6 +214,16 @@ func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
 }
 
 func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
+	return checkIgnoredFiles(dir, relPaths, false)
+}
+
+// IgnoredFilesNoIndex checks .gitignore rules without excluding already-tracked
+// files, allowing callers to tell if a tracked file is already listed in .gitignore.
+func IgnoredFilesNoIndex(dir string, relPaths []string) (map[string]bool, error) {
+	return checkIgnoredFiles(dir, relPaths, true)
+}
+
+func checkIgnoredFiles(dir string, relPaths []string, noIndex bool) (map[string]bool, error) {
 	ignored := make(map[string]bool)
 	if len(relPaths) == 0 {
 		return ignored, nil
@@ -215,7 +234,12 @@ func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
 		normalized[i] = filepath.ToSlash(p)
 	}
 
-	cmd := exec.Command("git", "-C", dir, "check-ignore", "--stdin", "-z")
+	args := []string{"-C", dir, "check-ignore"}
+	if noIndex {
+		args = append(args, "--no-index")
+	}
+	args = append(args, "--stdin", "-z")
+	cmd := exec.Command("git", args...)
 	cmd.Stdin = strings.NewReader(strings.Join(normalized, "\x00") + "\x00")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -235,4 +259,38 @@ func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
 		}
 	}
 	return ignored, nil
+}
+
+// TrackedFiles reports which of relPaths are currently tracked in the Git index.
+func TrackedFiles(dir string, relPaths []string) (map[string]bool, error) {
+	tracked := make(map[string]bool)
+	if len(relPaths) == 0 {
+		return tracked, nil
+	}
+
+	const batchSize = 200
+	for start := 0; start < len(relPaths); start += batchSize {
+		end := start + batchSize
+		if end > len(relPaths) {
+			end = len(relPaths)
+		}
+		args := make([]string, 0, 5+(end-start))
+		args = append(args, "-C", dir, "--literal-pathspecs", "ls-files", "-z", "--")
+		for _, p := range relPaths[start:end] {
+			args = append(args, filepath.ToSlash(p))
+		}
+		cmd := exec.Command("git", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		for _, entry := range bytes.Split(stdout.Bytes(), []byte{0}) {
+			if len(entry) > 0 {
+				tracked[string(entry)] = true
+			}
+		}
+	}
+	return tracked, nil
 }
