@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "0"
   no-ignore:
-    description: "Ignore .envguardignore rules during the scan (true or false)"
+    description: "Disable .envguardignore rules and inline envguard:ignore comments during the scan (true or false)"
     required: false
     default: "false"
   sarif-file:

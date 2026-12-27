@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/20TIET04/envguard/internal/output"
 	"github.com/20TIET04/envguard/internal/scanner"
@@ -43,6 +42,7 @@ var scanCmd = &cobra.Command{
 	Short: "Scan a directory, staged files, or Git history for secrets and config issues",
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		cmd.SilenceUsage = false
 		if jsonOutput && sarifOutput {
 			return fmt.Errorf("cannot use --json and --sarif together")
 		}
@@ -112,7 +112,7 @@ var scanCmd = &cobra.Command{
 		minRank := scanner.SeverityRank(minSeverity)
 		for _, f := range findings {
 			if scanner.SeverityRank(f.Severity) >= minRank {
-				os.Exit(1)
+				return &ExitError{Code: ExitCodeFindings, Silent: true}
 			}
 		}
 		return nil
@@ -123,7 +123,7 @@ func init() {
 	scanCmd.Flags().BoolVar(&stagedOnly, "staged", false, "Scan only git staged files (useful for pre-commit hooks)")
 	scanCmd.Flags().BoolVar(&scanHistory, "history", false, "Scan Git commit history for leaked secrets and .env files")
 	scanCmd.Flags().IntVar(&maxCommits, "max-commits", 0, "Maximum number of commits to inspect with --history (0 = all)")
-	scanCmd.Flags().BoolVar(&noIgnore, "no-ignore", false, "Do not apply .envguardignore rules during the scan")
+	scanCmd.Flags().BoolVar(&noIgnore, "no-ignore", false, "Disable .envguardignore rules and inline envguard:ignore comments during the scan")
 	scanCmd.Flags().BoolVar(&jsonOutput, "json", false, "Output findings in JSON format for CI/CD pipelines")
 	scanCmd.Flags().BoolVar(&sarifOutput, "sarif", false, "Output findings in SARIF 2.1.0 format for GitHub Code Scanning")
 	scanCmd.Flags().StringVar(&failOn, "fail-on", "medium", "Minimum severity to fail with exit code 1 (medium, high, critical)")

@@ -1,6 +1,7 @@
 package gitutil
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,5 +83,62 @@ func TestIgnoredFilesNoMatchesReturnsNoError(t *testing.T) {
 	}
 	if len(ignored) != 0 {
 		t.Fatalf("expected empty ignored map, got %v", ignored)
+	}
+}
+
+func TestStagedFileSizeAndBoundedSample(t *testing.T) {
+	repo := initTestRepo(t)
+
+	smallData := []byte("small staged file\n")
+	exactData := bytes.Repeat([]byte("E"), 4096)
+	largePrefix := bytes.Repeat([]byte("L"), 4096)
+	largeData := append(append([]byte{}, largePrefix...), bytes.Repeat([]byte("Z"), 6<<20)...)
+
+	if err := os.WriteFile(filepath.Join(repo, "small.txt"), smallData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "exact.txt"), exactData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "large.txt"), largeData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "small.txt", "exact.txt", "large.txt")
+
+	szSmall, err := StagedFileSize(repo, "small.txt")
+	if err != nil || szSmall != int64(len(smallData)) {
+		t.Fatalf("StagedFileSize(small.txt) = (%d, %v), want (%d, nil)", szSmall, err, len(smallData))
+	}
+	sampleSmall, err := StagedFileSample(repo, "small.txt", 4096)
+	if err != nil || !bytes.Equal(sampleSmall, smallData) {
+		t.Fatalf("StagedFileSample(small.txt) mismatch: err=%v len=%d", err, len(sampleSmall))
+	}
+
+	szExact, err := StagedFileSize(repo, "exact.txt")
+	if err != nil || szExact != 4096 {
+		t.Fatalf("StagedFileSize(exact.txt) = (%d, %v), want (4096, nil)", szExact, err)
+	}
+	sampleExact, err := StagedFileSample(repo, "exact.txt", 4096)
+	if err != nil || !bytes.Equal(sampleExact, exactData) {
+		t.Fatalf("StagedFileSample(exact.txt) mismatch: err=%v len=%d", err, len(sampleExact))
+	}
+
+	szLarge, err := StagedFileSize(repo, "large.txt")
+	if err != nil || szLarge != int64(len(largeData)) {
+		t.Fatalf("StagedFileSize(large.txt) = (%d, %v), want (%d, nil)", szLarge, err, len(largeData))
+	}
+	sampleLarge, err := StagedFileSample(repo, "large.txt", 4096)
+	if err != nil {
+		t.Fatalf("StagedFileSample(large.txt) returned error: %v", err)
+	}
+	if len(sampleLarge) != 4096 || !bytes.Equal(sampleLarge, largePrefix) {
+		t.Fatalf("StagedFileSample(large.txt) returned %d bytes; prefix match=%v", len(sampleLarge), bytes.Equal(sampleLarge, largePrefix))
+	}
+
+	if _, err := StagedFileSize(repo, "missing.txt"); err == nil {
+		t.Error("expected error from StagedFileSize for missing path")
+	}
+	if _, err := StagedFileSample(repo, "missing.txt", 4096); err == nil {
+		t.Error("expected error from StagedFileSample for missing path")
 	}
 }

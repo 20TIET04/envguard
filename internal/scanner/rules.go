@@ -227,7 +227,7 @@ func DefaultRules() []Rule {
 		{
 			ID:          "PRIVATE-KEY",
 			Description: "Private Key block detected",
-			Pattern:     regexp.MustCompile(`-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`),
+			Pattern:     regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`),
 			Severity:    SeverityCritical,
 		},
 	}
