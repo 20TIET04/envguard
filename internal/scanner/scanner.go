@@ -109,7 +109,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	var findings []Finding
 	var scanErrs []error
 
-	hygieneFindings, hErr := checkConfigHygiene(root, matcher)
+	hygieneFindings, hErr := checkConfigHygiene(root, matcher, opts)
 	findings = append(findings, hygieneFindings...)
 	if hErr != nil {
 		scanErrs = append(scanErrs, hErr)
@@ -123,15 +123,25 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return err
 		}
 
+		// Never follow symlinks (files or directories) so the scanner cannot
+		// read outside the repository or bypass maxFileSizeBytes.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+
 		if d.IsDir() {
 			if path != root {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
-				if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+				if _, statErr := os.Lstat(filepath.Join(path, ".git")); statErr == nil {
 					return filepath.SkipDir
 				}
 			}
+			return nil
+		}
+
+		if !d.Type().IsRegular() {
 			return nil
 		}
 
@@ -200,14 +210,14 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if IsDockerComposeFile(e.relPath) {
-			dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), e.relPath)
+			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), e.relPath, opts)
 			findings = append(findings, dcFindings...)
 			if dcErr != nil {
 				scanErrs = append(scanErrs, dcErr)
 			}
 		}
 
-		fileFindings, fErr := scanReader(bytes.NewReader(text), e.relPath, rules)
+		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), e.relPath, rules, opts)
 		findings = append(findings, fileFindings...)
 		if fErr != nil {
 			scanErrs = append(scanErrs, fErr)
@@ -264,24 +274,34 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 			})
 		}
 
+		size, err := gitutil.StagedFileSize(repoRoot, relPath)
+		if err != nil {
+			scanErrs = append(scanErrs, err)
+			continue
+		}
+		if size == 0 {
+			continue
+		}
+		if size > maxFileSizeBytes {
+			sample, err := gitutil.StagedFileSample(repoRoot, relPath, 4096)
+			if err != nil {
+				scanErrs = append(scanErrs, err)
+				continue
+			}
+			if _, isBin := prepareTextContent(sample); isBin {
+				continue
+			}
+			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, size, maxFileSizeBytes)
+			findings = append(findings, oversizedFileFinding(relPath, size))
+			continue
+		}
+
 		content, err := gitutil.StagedFileContent(repoRoot, relPath)
 		if err != nil {
 			scanErrs = append(scanErrs, err)
 			continue
 		}
 		if len(content) == 0 {
-			continue
-		}
-		if len(content) > maxFileSizeBytes {
-			sample := content
-			if len(sample) > 4096 {
-				sample = sample[:4096]
-			}
-			if _, isBin := prepareTextContent(sample); isBin {
-				continue
-			}
-			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, len(content), maxFileSizeBytes)
-			findings = append(findings, oversizedFileFinding(relPath, int64(len(content))))
 			continue
 		}
 
@@ -291,7 +311,7 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if isSensitiveEnv {
-			envFindings, envErr := checkUnsafeEnvFlagsReader(bytes.NewReader(text), relPath)
+			envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
 			findings = append(findings, envFindings...)
 			if envErr != nil {
 				scanErrs = append(scanErrs, envErr)
@@ -299,14 +319,14 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if IsDockerComposeFile(relPath) {
-			dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), relPath)
+			dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), relPath, opts)
 			findings = append(findings, dcFindings...)
 			if dcErr != nil {
 				scanErrs = append(scanErrs, dcErr)
 			}
 		}
 
-		fileFindings, fErr := scanReader(bytes.NewReader(text), relPath, rules)
+		fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), relPath, rules, opts)
 		findings = append(findings, fileFindings...)
 		if fErr != nil {
 			scanErrs = append(scanErrs, fErr)
@@ -461,11 +481,6 @@ func startsYAMLBlockScalar(line string) bool {
 		return false
 	}
 	return yamlBlockScalarPattern.MatchString(clean)
-}
-
-func updateTripleQuoteState(line, active string) (inStringForLine bool, nextActive string) {
-	inLine, next, _ := updateTripleQuoteStateForLang(line, active, false, commentStyles{hash: true, tripleQuotes: true})
-	return inLine, next
 }
 
 // findTripleQuoteClose returns the index of the closing triple quote q in line
@@ -809,26 +824,46 @@ func (s *yamlMultilineState) nextLine(line string, trackQuotes bool) (inMultilin
 	return false
 }
 
+func isKeyArmorHeaderLine(line string) bool {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := line[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func privateKeyHashMaterial(lines []string, startIdx int, header string) string {
 	var b strings.Builder
 	b.WriteString(header)
-	collected := 0
-	for i := startIdx + 1; i < len(lines) && collected < 4; i++ {
+	bodyCollected := 0
+	for i := startIdx + 1; i < len(lines) && i <= startIdx+32 && bodyCollected < 4; i++ {
 		t := strings.TrimSpace(lines[i])
 		if t == "" {
 			continue
 		}
 		b.WriteByte('\n')
 		b.WriteString(t)
-		collected++
 		if strings.Contains(t, "-----END ") {
 			break
+		}
+		if !isKeyArmorHeaderLine(t) {
+			bodyCollected++
 		}
 	}
 	return b.String()
 }
 
 func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error) {
+	return scanReaderWithOptions(r, displayPath, rules, ScanOptions{})
+}
+
+func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts ScanOptions) ([]Finding, error) {
 	lines, err := readAllLines(r)
 	if err != nil {
 		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
@@ -888,7 +923,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 
 		var ignoreAll bool
 		var ignoredRules map[string]bool
-		if !inMultilineString {
+		if !opts.NoIgnore && !inMultilineString {
 			ignoreAll, ignoredRules = parseIgnoreDirectiveForLang(line, styles)
 			if ignoreAll {
 				continue
@@ -986,20 +1021,12 @@ func isCoveredByRuleMatch(candidate string, matched []string) bool {
 	return false
 }
 
-func shouldIgnoreRule(line, ruleID string) bool {
-	return shouldIgnoreRuleForPath(line, ruleID, "")
-}
-
 func shouldIgnoreRuleForPath(line, ruleID, displayPath string) bool {
 	ignoreAll, ignoredRules := parseIgnoreDirectiveForLang(line, commentStylesForPath(displayPath))
 	if ignoreAll {
 		return true
 	}
 	return ignoredRules[strings.ToUpper(ruleID)]
-}
-
-func parseIgnoreDirective(line string) (bool, map[string]bool) {
-	return parseIgnoreDirectiveForLang(line, commentStylesForPath(""))
 }
 
 func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[string]bool) {

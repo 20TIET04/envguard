@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -105,6 +107,71 @@ func StagedFiles(repoRoot string) ([]string, error) {
 		}
 	}
 	return files, nil
+}
+
+// StagedFileSize returns the uncompressed blob size in bytes for a staged file
+// in the Git index without loading its content into memory.
+func StagedFileSize(repoRoot, relPath string) (int64, error) {
+	spec := ":" + filepath.ToSlash(relPath)
+	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "-s", spec)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("failed to determine staged size for %s: %w (%s)", relPath, err, strings.TrimSpace(stderr.String()))
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(stdout.String()), 10, 64)
+	if err != nil || size < 0 {
+		return 0, fmt.Errorf("invalid staged size for %s: %q", relPath, strings.TrimSpace(stdout.String()))
+	}
+	return size, nil
+}
+
+// StagedFileSample reads at most maxBytes from the staged blob without buffering
+// the full object in memory, cleanly terminating the git subprocess when truncated.
+func StagedFileSample(repoRoot, relPath string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	spec := ":" + filepath.ToSlash(relPath)
+	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "blob", spec)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open pipe for staged sample %s: %w", relPath, err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start git cat-file for %s: %w", relPath, err)
+	}
+
+	// Read up to maxBytes+1 so we can distinguish clean EOF from truncation.
+	buf, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	_ = stdout.Close()
+
+	if readErr != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("failed to sample staged content for %s: %w", relPath, readErr)
+	}
+
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return buf, nil
+	}
+
+	if waitErr := cmd.Wait(); waitErr != nil {
+		return nil, fmt.Errorf("failed to sample staged content for %s: %w (%s)", relPath, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return buf, nil
 }
 
 func StagedFileContent(repoRoot, relPath string) ([]byte, error) {

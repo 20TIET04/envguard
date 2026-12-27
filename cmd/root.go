@@ -1,11 +1,40 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
 )
+
+const (
+	// ExitCodeOK indicates the command succeeded with no actionable findings.
+	ExitCodeOK = 0
+	// ExitCodeFindings indicates the scan completed and found secrets or hygiene issues.
+	ExitCodeFindings = 1
+	// ExitCodeError indicates an operational, input, I/O, or Git error.
+	ExitCodeError = 2
+)
+
+// ExitError carries an explicit process exit code. When Silent is true,
+// Execute does not print an extra message to stderr.
+type ExitError struct {
+	Code   int
+	Err    error
+	Silent bool
+}
+
+func (e *ExitError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.Code)
+}
+
+func (e *ExitError) Unwrap() error {
+	return e.Err
+}
 
 var rootCmd = &cobra.Command{
 	Use:           "envguard",
@@ -14,9 +43,23 @@ var rootCmd = &cobra.Command{
 	SilenceErrors: true,
 }
 
-func Execute() {
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+// Run executes the root command and returns the appropriate process exit code.
+func Run() int {
+	err := rootCmd.Execute()
+	if err == nil {
+		return ExitCodeOK
 	}
+	var exitErr *ExitError
+	if errors.As(err, &exitErr) {
+		if !exitErr.Silent && exitErr.Err != nil {
+			fmt.Fprintln(os.Stderr, exitErr.Err)
+		}
+		return exitErr.Code
+	}
+	fmt.Fprintln(os.Stderr, err)
+	return ExitCodeError
+}
+
+func Execute() {
+	os.Exit(Run())
 }

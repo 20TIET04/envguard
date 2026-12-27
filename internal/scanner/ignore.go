@@ -18,6 +18,10 @@ type IgnoreMatcher struct {
 
 func LoadIgnoreMatcher(root string) *IgnoreMatcher {
 	ignorePath := filepath.Join(root, ".envguardignore")
+	info, err := os.Lstat(ignorePath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return &IgnoreMatcher{}
+	}
 	f, err := os.Open(ignorePath)
 	if err != nil {
 		return &IgnoreMatcher{}

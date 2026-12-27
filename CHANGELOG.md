@@ -2,6 +2,21 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.3] - 2026-12-27
+
+### Security Fixes
+- **Symlink Traversal & Hook Overwrite Prevention (High):**
+  - Updated `ScanDirWithOptions` and `checkConfigHygiene` to detect and skip symlinks (`d.Type()&fs.ModeSymlink != 0`) and non-regular files inside `filepath.WalkDir`, and added `os.Lstat` guards before reading `.env*`, `.env.example`/`.env.sample`/`.env.template`, `.gitignore`, `.envguardignore`, and `docker-compose` files so the scanner never reads outside the repository or bypasses `maxFileSizeBytes`.
+  - Hardened `envguard init` (including `--force`) to inspect `.git`, `.git/hooks`, and `.git/hooks/pre-commit` with `os.Lstat` and immediately refuse symlink targets without modifying or `chmod`-ing them, and created hook backups with `O_CREATE|O_EXCL`.
+- **PGP Private Key Block Detection (High):** Updated `PRIVATE-KEY` regex to match ASCII-armored `PGP PRIVATE KEY BLOCK` headers alongside PEM formats, ensured `Redact` masks the header cleanly, and updated `privateKeyHashMaterial` to read past PGP/PEM armor headers (`Version:`, `Comment:`, etc.) so rotated PGP keys produce distinct baseline fingerprints.
+- **Staged Scan OOM Prevention (High):** Added `gitutil.StagedFileSize` (`git cat-file -s`) and `gitutil.StagedFileSample` (`StdoutPipe` + `io.LimitReader` with clean subprocess termination) so `ScanStagedWithOptions` checks staged blob sizes first and samples only 4 KiB for oversized blobs (>5 MiB) before emitting `SCAN-FILE-TOO-LARGE` without buffering full blobs in memory.
+- **`--no-ignore` Enforcement on Inline Comments (High):** Propagated `NoIgnore` through `scanReaderWithOptions`, `CheckDockerComposeReaderWithOptions`, `checkUnsafeEnvFlagsReaderWithOptions`, `ScanStagedWithOptions`, and `ScanHistoryWithOptions` so `--no-ignore` disables both `.envguardignore` and inline `envguard:ignore` directives across all scan modes.
+
+### Operational & Parser Improvements
+- **Distinct CLI Exit Codes (`0`, `1`, `2`):** Separated operational/input/I/O/Git errors (exit code `2`) from completed scans with findings (exit code `1`) and clean scans (exit code `0`), and documented the exit code table in `README.md`.
+- **Real `yaml.v3` Docker Compose Analysis:** Rebuilt `CheckDockerComposeReader` on `gopkg.in/yaml.v3` (`yaml.Node`) to preserve exact line numbers, honor inline `envguard:ignore` comments only when `NoIgnore == false`, support `environment` mappings and sequences, YAML anchors/aliases and `<<` merge keys, multiline scalars, long-syntax `volumes`, and exposed `ports` detection (`HYGIENE-DOCKER-EXPOSED-PORT`), with graceful fallback for malformed YAML.
+- **GitHub Actions & Static Analysis Hardening:** Added top-level `permissions: contents: read` and `staticcheck ./...` to `.github/workflows/ci.yml`, pinned all external actions across `ci.yml`, `codeql.yml`, and `release.yml` to verified 40-character commit SHAs, and removed unused internal helpers for zero `staticcheck` findings.
+
 ## [v1.6.2] - 2026-12-26
 
 ### Security Fixes

@@ -39,12 +39,27 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 	if err != nil {
 		return err
 	}
+
+	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(hooksDir, 0755); err != nil {
 		return fmt.Errorf("failed to create hooks directory: %w", err)
 	}
+	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
+		return err
+	}
 
 	hookPath := filepath.Join(hooksDir, "pre-commit")
-	if info, statErr := os.Stat(hookPath); statErr == nil {
+	if info, statErr := os.Lstat(hookPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("security error: refusing to modify symlinked pre-commit hook at %s", hookPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("security error: refusing to modify non-regular pre-commit hook at %s", hookPath)
+		}
+
 		existing, readErr := os.ReadFile(hookPath)
 		if readErr != nil {
 			return fmt.Errorf("failed to read existing pre-commit hook: %w", readErr)
@@ -99,16 +114,54 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 	return nil
 }
 
+func rejectSymlinkHooksDir(hooksDir string) error {
+	cleanHooks := filepath.Clean(hooksDir)
+	parentDir := filepath.Dir(cleanHooks)
+	if filepath.Base(parentDir) == ".git" {
+		if parentInfo, err := os.Lstat(parentDir); err == nil {
+			if parentInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("security error: refusing to use symlinked .git directory at %s", parentDir)
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to inspect .git directory %s: %w", parentDir, err)
+		}
+	}
+
+	info, err := os.Lstat(cleanHooks)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect hooks directory %s: %w", cleanHooks, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("security error: refusing to use symlinked hooks directory at %s", cleanHooks)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("security error: hooks path %s is not a directory", cleanHooks)
+	}
+	return nil
+}
+
 func backupExistingHook(hookPath string, data []byte, perm os.FileMode) (string, error) {
 	if perm == 0 {
 		perm = 0644
 	}
 	backupPath := hookPath + ".bak"
-	if _, err := os.Stat(backupPath); err == nil {
+	if _, err := os.Lstat(backupPath); err == nil {
 		backupPath = fmt.Sprintf("%s.bak.%d", hookPath, time.Now().UnixNano())
 	}
-	if err := os.WriteFile(backupPath, data, perm); err != nil {
+	f, err := os.OpenFile(backupPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
 		return "", fmt.Errorf("failed to back up existing hook: %w", err)
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("failed to back up existing hook: %w", writeErr)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("failed to back up existing hook: %w", closeErr)
 	}
 	return backupPath, nil
 }

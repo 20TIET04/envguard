@@ -103,12 +103,13 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			return nil
 		}
 
+		scanOpts := ScanOptions{NoIgnore: opts.NoIgnore}
 		var blobErrs []error
 		for _, hp := range paths {
 			var pathFindings []Finding
 
 			if IsSensitiveEnvFile(hp.Path) {
-				envFindings, envErr := checkUnsafeEnvFlagsReader(bytes.NewReader(text), hp.Path)
+				envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), hp.Path, scanOpts)
 				pathFindings = append(pathFindings, envFindings...)
 				if envErr != nil {
 					blobErrs = append(blobErrs, envErr)
@@ -116,14 +117,14 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			}
 
 			if IsDockerComposeFile(hp.Path) {
-				dcFindings, dcErr := CheckDockerComposeReader(bytes.NewReader(text), hp.Path)
+				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), hp.Path, scanOpts)
 				pathFindings = append(pathFindings, dcFindings...)
 				if dcErr != nil {
 					blobErrs = append(blobErrs, dcErr)
 				}
 			}
 
-			fileFindings, fErr := scanReader(bytes.NewReader(text), hp.Path, rules)
+			fileFindings, fErr := scanReaderWithOptions(bytes.NewReader(text), hp.Path, rules, scanOpts)
 			pathFindings = append(pathFindings, fileFindings...)
 			if fErr != nil {
 				blobErrs = append(blobErrs, fErr)
