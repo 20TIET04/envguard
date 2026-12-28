@@ -85,11 +85,11 @@ func CheckConfigHygiene(root string) ([]Finding, error) {
 }
 
 func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
-	cleanRoot := filepath.Clean(root)
 	rootInfo, err := rejectSymlinkTarget(root, false)
 	if err != nil {
 		return nil, err
 	}
+	cleanRoot := filepath.Clean(root)
 	if !rootInfo.IsDir() {
 		if !rootInfo.Mode().IsRegular() {
 			return nil, nil
@@ -102,6 +102,10 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 			return checkUnsafeEnvFlagsWithOptions(cleanRoot, displayName, opts)
 		}
 		return nil, nil
+	}
+
+	if err := rejectSymlinkDotGit(cleanRoot); err != nil {
+		return nil, err
 	}
 
 	rootFS, err := os.OpenRoot(cleanRoot)
@@ -251,16 +255,17 @@ var envTemplateSuffixes = []string{
 }
 
 func IsSensitiveEnvFile(relPath string) bool {
-	base := strings.ToLower(filepath.Base(relPath))
+	base := strings.ToLower(path.Base(filepath.ToSlash(relPath)))
+	if !isEnvOrEnvrcFileName(base) {
+		return false
+	}
+	finalExt := filepath.Ext(base)
 	for _, suffix := range envTemplateSuffixes {
-		if strings.HasSuffix(base, suffix) && base != suffix {
+		if finalExt == suffix && base != suffix {
 			return false
 		}
 	}
-	if base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") {
-		return true
-	}
-	return strings.HasSuffix(base, ".env") && len(base) > len(".env")
+	return true
 }
 
 func IsDockerComposeFile(relPath string) bool {

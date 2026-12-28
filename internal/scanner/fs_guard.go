@@ -10,79 +10,106 @@ import (
 	"strings"
 )
 
-func scanPathAncestors(p string) []string {
-	clean := filepath.Clean(p)
-	if clean == "." || clean == string(filepath.Separator) {
-		return []string{clean}
+// RawPathPrefixes splits rawPath left-to-right WITHOUT calling filepath.Clean,
+// preserving intermediate ".." and symlink directory components so callers can
+// inspect every traversed prefix with os.Lstat before any ".." collapsing.
+func RawPathPrefixes(rawPath string) []string {
+	if rawPath == "" {
+		return []string{""}
 	}
-	var chain []string
-	cur := clean
-	for {
-		chain = append(chain, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
+	vol := filepath.VolumeName(rawPath)
+	rest := rawPath[len(vol):]
+	rooted := len(rest) > 0 && (rest[0] == '/' || os.IsPathSeparator(rest[0]))
+
+	var segs []string
+	start := 0
+	for i := 0; i <= len(rest); i++ {
+		if i == len(rest) || rest[i] == '/' || os.IsPathSeparator(rest[i]) {
+			seg := rest[start:i]
+			start = i + 1
+			if seg == "" || seg == "." {
+				continue
+			}
+			segs = append(segs, seg)
 		}
-		cur = parent
 	}
-	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
-		chain[i], chain[j] = chain[j], chain[i]
+
+	sep := string(filepath.Separator)
+	if len(segs) == 0 {
+		if rooted {
+			return []string{vol + sep}
+		}
+		if vol != "" {
+			return []string{vol + "."}
+		}
+		return []string{"."}
 	}
-	return chain
+
+	prefixes := make([]string, 0, len(segs)+1)
+	cur := vol
+	if rooted {
+		cur = vol + sep
+		prefixes = append(prefixes, cur)
+	}
+	for _, seg := range segs {
+		switch {
+		case cur == "":
+			cur = seg
+		case strings.HasSuffix(cur, sep):
+			cur += seg
+		default:
+			cur += sep + seg
+		}
+		prefixes = append(prefixes, cur)
+	}
+	return prefixes
 }
 
-// isAncestorOrEqual reports whether base is equal to or a directory ancestor of child.
-func isAncestorOrEqual(base, child string) bool {
-	cleanBase := filepath.Clean(base)
-	cleanChild := filepath.Clean(child)
-	rel, err := filepath.Rel(cleanBase, cleanChild)
+// IsAllowedSystemSymlinkAncestor permits only canonical macOS system root symlinks
+// (/tmp -> private/tmp, /var -> private/var, /etc -> private/etc) when traversed
+// as a non-final ancestor. Environment variables ($TMPDIR, $HOME) are never trusted.
+func IsAllowedSystemSymlinkAncestor(comp string, isFinal bool) bool {
+	return isAllowedDarwinSystemSymlink(runtime.GOOS, comp, isFinal, os.Readlink)
+}
+
+func isAllowedDarwinSystemSymlink(goos, comp string, isFinal bool, readlink func(string) (string, error)) bool {
+	if isFinal || goos != "darwin" {
+		return false
+	}
+	var wantRel, wantAbs string
+	switch comp {
+	case "/tmp":
+		wantRel, wantAbs = "private/tmp", "/private/tmp"
+	case "/var":
+		wantRel, wantAbs = "private/var", "/private/var"
+	case "/etc":
+		wantRel, wantAbs = "private/etc", "/private/etc"
+	default:
+		return false
+	}
+	dest, err := readlink(comp)
 	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	dest = strings.TrimRight(dest, "/")
+	return dest == wantRel || dest == wantAbs
 }
 
-// isAllowedSystemSymlinkAncestor permits OS-level system mount symlinks (such as
-// macOS /tmp -> /private/tmp, /var -> /private/var, or immutable Linux /home -> /var/home)
-// strictly above the user's home directory or system temp root, never for a scan target itself.
-func isAllowedSystemSymlinkAncestor(comp string) bool {
-	cleanComp := filepath.Clean(comp)
-	if runtime.GOOS == "darwin" && (cleanComp == "/tmp" || cleanComp == "/var" || cleanComp == "/etc") {
-		return true
-	}
-	if tmp := os.TempDir(); tmp != "" && isAncestorOrEqual(cleanComp, tmp) {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		homeParent := filepath.Dir(filepath.Clean(home))
-		if homeParent != "" && isAncestorOrEqual(cleanComp, homeParent) {
-			return true
-		}
-	}
-	return false
-}
-
-// rejectSymlinkTarget inspects every ancestor component and the final target
-// component with os.Lstat, rejecting both symlink roots and intermediate
-// symlink directories. If allowMissingFinal is true, a non-existent final
-// target is allowed as long as all existing ancestor components are regular
-// directories and not symlinks.
-func rejectSymlinkTarget(target string, allowMissingFinal bool) (os.FileInfo, error) {
-	cleanTarget := filepath.Clean(target)
-	ancestors := scanPathAncestors(cleanTarget)
+func rejectRawSymlinkComponents(target string, allowMissingFinal bool) (os.FileInfo, error) {
+	prefixes := RawPathPrefixes(target)
 	var finalInfo os.FileInfo
 
-	for idx, comp := range ancestors {
-		isFinal := idx == len(ancestors)-1
+	for idx, comp := range prefixes {
+		isFinal := idx == len(prefixes)-1
 		info, err := os.Lstat(comp)
 		if err != nil {
-			if os.IsNotExist(err) && allowMissingFinal {
+			if os.IsNotExist(err) && allowMissingFinal && isFinal {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("failed to stat %s: %w", target, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if !isFinal && isAllowedSystemSymlinkAncestor(comp) {
+			if IsAllowedSystemSymlinkAncestor(comp, isFinal) {
 				continue
 			}
 			if isFinal {
@@ -90,11 +117,92 @@ func rejectSymlinkTarget(target string, allowMissingFinal bool) (os.FileInfo, er
 			}
 			return nil, fmt.Errorf("security error: refusing to traverse symlinked path component %s in %s", comp, target)
 		}
+		if !isFinal && !info.IsDir() {
+			return nil, fmt.Errorf("failed to stat %s: component %s is not a directory", target, comp)
+		}
 		if isFinal {
 			finalInfo = info
 		}
 	}
 	return finalInfo, nil
+}
+
+// rejectSymlinkPWD rejects relative target resolution (such as "cd symrepo && envguard scan .")
+// when $PWD is an absolute path pointing to the same directory as "." via an unallowed symlink.
+func rejectSymlinkPWD() error {
+	pwd := os.Getenv("PWD")
+	if pwd == "" || !filepath.IsAbs(pwd) {
+		return nil
+	}
+	dotInfo, err := os.Stat(".")
+	if err != nil {
+		return nil
+	}
+	pwdInfo, err := os.Stat(pwd)
+	if err != nil || !os.SameFile(dotInfo, pwdInfo) {
+		return nil
+	}
+	_, err = rejectRawSymlinkComponents(pwd, false)
+	return err
+}
+
+// rejectSymlinkDotGit rejects a directory whose .git entry is a symbolic link,
+// while preserving regular .git files used by git worktrees and submodules.
+func rejectSymlinkDotGit(dir string) error {
+	gitPath := filepath.Join(dir, ".git")
+	info, err := os.Lstat(gitPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect %s: %w", gitPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("security error: refusing to use symlinked .git at %s", gitPath)
+	}
+	return nil
+}
+
+// rejectSymlinkTarget inspects every raw component of target left-to-right with
+// os.Lstat BEFORE any filepath.Clean / ".." collapsing, rejecting both symlink
+// roots and intermediate symlink directories.
+func rejectSymlinkTarget(target string, allowMissingFinal bool) (os.FileInfo, error) {
+	if !filepath.IsAbs(target) {
+		if err := rejectSymlinkPWD(); err != nil {
+			return nil, err
+		}
+	}
+	return rejectRawSymlinkComponents(target, allowMissingFinal)
+}
+
+// rejectSymlinkAncestors inspects every non-final raw component of target
+// left-to-right with os.Lstat BEFORE any filepath.Clean / ".." collapsing
+// (plus $PWD for relative paths), leaving final leaf symlink classification
+// (errSymlinkFile) to confined os.Root Lstat helpers.
+func rejectSymlinkAncestors(target string) error {
+	if !filepath.IsAbs(target) {
+		if err := rejectSymlinkPWD(); err != nil {
+			return err
+		}
+	}
+	prefixes := RawPathPrefixes(target)
+	for idx := 0; idx < len(prefixes)-1; idx++ {
+		comp := prefixes[idx]
+		info, err := os.Lstat(comp)
+		if err != nil {
+			return fmt.Errorf("failed to stat %s: %w", target, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if IsAllowedSystemSymlinkAncestor(comp, false) {
+				continue
+			}
+			return fmt.Errorf("security error: refusing to traverse symlinked path component %s in %s", comp, target)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("failed to stat %s: component %s is not a directory", target, comp)
+		}
+	}
+	return nil
 }
 
 func isRegularNonSymlinkInRoot(rootFS *os.Root, relPath string) (bool, error) {

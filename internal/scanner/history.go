@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
@@ -23,9 +24,16 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 	if _, err := rejectSymlinkTarget(dir, false); err != nil {
 		return nil, err
 	}
-	repoRoot, err := gitutil.RepoRoot(dir)
+	cleanDir := filepath.Clean(dir)
+	if err := rejectSymlinkDotGit(cleanDir); err != nil {
+		return nil, err
+	}
+	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
+	}
+	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return nil, err
 	}
 
 	blobs, err := gitutil.HistoryBlobs(repoRoot, opts.MaxCommits)

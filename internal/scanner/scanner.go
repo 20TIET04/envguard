@@ -76,11 +76,11 @@ var (
 )
 
 func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
-	cleanPath := filepath.Clean(path)
-	parentDir := filepath.Dir(cleanPath)
-	if _, err := rejectSymlinkTarget(parentDir, false); err != nil {
+	if err := rejectSymlinkAncestors(path); err != nil {
 		return nil, err
 	}
+	cleanPath := filepath.Clean(path)
+	parentDir := filepath.Dir(cleanPath)
 	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		return nil, err
@@ -90,11 +90,11 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 }
 
 func readFileSample(path string, maxLen int) ([]byte, error) {
-	cleanPath := filepath.Clean(path)
-	parentDir := filepath.Dir(cleanPath)
-	if _, err := rejectSymlinkTarget(parentDir, false); err != nil {
+	if err := rejectSymlinkAncestors(path); err != nil {
 		return nil, err
 	}
+	cleanPath := filepath.Clean(path)
+	parentDir := filepath.Dir(cleanPath)
 	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		return nil, err
@@ -210,11 +210,11 @@ func ScanDir(root string) ([]Finding, error) {
 }
 
 func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
-	cleanRoot := filepath.Clean(root)
 	rootInfo, err := rejectSymlinkTarget(root, false)
 	if err != nil {
 		return nil, err
 	}
+	cleanRoot := filepath.Clean(root)
 
 	rules := DefaultRules()
 	if !rootInfo.IsDir() {
@@ -249,6 +249,10 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		return scanFileContentWithRules(content, displayName, rules, opts, IsSensitiveEnvFile(displayName))
 	}
 
+	if err := rejectSymlinkDotGit(cleanRoot); err != nil {
+		return nil, err
+	}
+
 	rootFS, err := os.OpenRoot(cleanRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open scan root %s: %w", root, err)
@@ -260,6 +264,13 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		matcher = LoadIgnoreMatcherInRoot(rootFS, cleanRoot)
 	}
 	isRepo := gitutil.IsGitRepo(cleanRoot)
+	if isRepo {
+		if repoRoot, rErr := gitutil.RepoRoot(cleanRoot); rErr == nil {
+			if err := rejectSymlinkDotGit(repoRoot); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var findings []Finding
 	var scanErrs []error
 
@@ -389,9 +400,16 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 	if _, err := rejectSymlinkTarget(dir, false); err != nil {
 		return nil, err
 	}
-	repoRoot, err := gitutil.RepoRoot(dir)
+	cleanDir := filepath.Clean(dir)
+	if err := rejectSymlinkDotGit(cleanDir); err != nil {
+		return nil, err
+	}
+	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
+	}
+	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return nil, err
 	}
 
 	files, err := gitutil.StagedFiles(repoRoot)
@@ -583,7 +601,7 @@ func parseHeredocDelimiter(line string, i int) (delim string, next int, ok bool)
 // (<<<), quoted text, comments and arithmetic shifts ($(( a << b ))) are skipped.
 func findHeredocStarts(line string) []heredocSpec {
 	var specs []heredocSpec
-	inSingle, inDouble, escaped := false, false, false
+	inSingle, inANSICSingle, inDouble, escaped := false, false, false, false
 	arithDepth := 0
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
@@ -595,15 +613,24 @@ func findHeredocStarts(line string) []heredocSpec {
 			escaped = true
 			continue
 		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
+		if !inSingle && !inANSICSingle && !inDouble && ch == '$' && i+1 < len(line) && line[i+1] == '\'' {
+			inANSICSingle = true
+			i++
 			continue
 		}
-		if ch == '"' && !inSingle {
+		if ch == '\'' && !inDouble {
+			if inANSICSingle {
+				inANSICSingle = false
+			} else {
+				inSingle = !inSingle
+			}
+			continue
+		}
+		if ch == '"' && !inSingle && !inANSICSingle {
 			inDouble = !inDouble
 			continue
 		}
-		if inSingle || inDouble {
+		if inSingle || inANSICSingle || inDouble {
 			continue
 		}
 		if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
@@ -814,7 +841,7 @@ func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts S
 				if candidate == h.delim {
 					pendingHeredocs = pendingHeredocs[1:]
 				}
-			} else {
+			} else if !lexState.inStringAtLineStart() {
 				pendingHeredocs = findHeredocStarts(line)
 			}
 		}
@@ -822,9 +849,8 @@ func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts S
 		var ignoreAll bool
 		var ignoredRules map[string]bool
 		if !inYAMLOrHeredoc {
-			startedInMultiline := lexState.inStringAtLineStart()
 			dirAll, dirRules := scanLineIgnoreWithState(line, styles, &lexState)
-			if !opts.NoIgnore && !startedInMultiline {
+			if !opts.NoIgnore {
 				ignoreAll, ignoredRules = dirAll, dirRules
 				if ignoreAll {
 					continue
@@ -1064,9 +1090,9 @@ var textFileExtensions = map[string]bool{
 }
 
 func isTextExtensionPath(relPath string) bool {
-	base := strings.ToLower(filepath.Base(relPath))
+	base := strings.ToLower(filepath.Base(filepath.ToSlash(relPath)))
 	ext := strings.ToLower(filepath.Ext(base))
-	if strings.HasPrefix(base, ".env") || isDockerfileName(base, ext) || IsDockerComposeFile(relPath) {
+	if isEnvOrEnvrcFileName(base) || strings.HasPrefix(base, ".env") || isDockerfileName(base, ext) || IsDockerComposeFile(relPath) {
 		return true
 	}
 	switch base {

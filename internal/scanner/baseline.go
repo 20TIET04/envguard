@@ -76,12 +76,12 @@ func BuildBaseline(findings []Finding) Baseline {
 }
 
 func WriteBaseline(path string, findings []Finding) error {
-	cleanPath := filepath.Clean(path)
-	if info, err := rejectSymlinkTarget(cleanPath, true); err != nil {
+	if info, err := rejectSymlinkTarget(path, true); err != nil {
 		return err
 	} else if info != nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("security error: refusing to write baseline to non-regular file %s", path)
 	}
+	cleanPath := filepath.Clean(path)
 
 	b := BuildBaseline(findings)
 	data, err := json.MarshalIndent(b, "", "  ")

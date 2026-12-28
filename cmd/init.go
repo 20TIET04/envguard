@@ -11,6 +11,7 @@ import (
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 	"github.com/20TIET04/envguard/internal/sanitize"
+	"github.com/20TIET04/envguard/internal/scanner"
 	"github.com/spf13/cobra"
 )
 
@@ -54,48 +55,72 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
-	hooksDir, err := gitutil.HooksDir(repoDir)
+	commonDir, err := gitutil.CommonDir(repoDir)
 	if err != nil {
 		return err
 	}
 
-	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
+	rawHooksDir, err := gitutil.HooksDir(repoDir)
+	if err != nil {
 		return err
 	}
 
-	if localHooks, hasLocal := gitutil.LocalHooksPath(repoDir); hasLocal {
-		cleanLocal := filepath.Clean(localHooks)
-		trimmedLocal := strings.TrimSpace(localHooks)
-		isRelative := !filepath.IsAbs(cleanLocal)
-		escapes := false
-		if strings.HasPrefix(trimmedLocal, "~") {
-			escapes = true
-		} else if isRelative {
-			if cleanLocal == ".." || strings.HasPrefix(cleanLocal, ".."+string(filepath.Separator)) || strings.HasPrefix(cleanLocal, "../") {
-				escapes = true
+	if err := rejectSymlinkHooksDir(rawHooksDir); err != nil {
+		return err
+	}
+	absHooksDir, err := filepath.Abs(rawHooksDir)
+	if err != nil {
+		return fmt.Errorf("failed to resolve hooks directory: %w", err)
+	}
+	if err := rejectSymlinkHooksDir(absHooksDir); err != nil {
+		return err
+	}
+
+	localHooks, hasLocal := gitutil.LocalHooksPath(repoDir)
+	globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir)
+	contained := isHooksDirContained(absHooksDir, repoRoot, commonDir)
+	localTilde := hasLocal && strings.HasPrefix(strings.TrimSpace(localHooks), "~")
+
+	if !contained || localTilde {
+		localEscapes := false
+		localIsRelative := false
+		if hasLocal {
+			cleanLocal := filepath.Clean(localHooks)
+			localIsRelative = !filepath.IsAbs(cleanLocal) && !localTilde
+			if localTilde {
+				localEscapes = true
+			} else if localIsRelative {
+				resolvedLocal := filepath.Join(repoRoot, cleanLocal)
+				localEscapes = !isHooksDirContained(resolvedLocal, repoRoot, commonDir)
 			} else {
-				resolved := filepath.Join(repoRoot, cleanLocal)
-				if !isHooksPathWithinRepo(resolved, repoDir, repoRoot) {
-					escapes = true
-				}
-			}
-		} else {
-			if !isHooksPathWithinRepo(cleanLocal, repoDir, repoRoot) || !isHooksPathWithinRepo(hooksDir, repoDir, repoRoot) {
-				escapes = true
+				localEscapes = !isHooksDirContained(cleanLocal, repoRoot, commonDir)
 			}
 		}
-		if escapes {
+
+		switch {
+		case hasLocal && localEscapes:
 			if !opts.allowGlobal {
-				if isRelative {
+				if localIsRelative {
 					return fmt.Errorf("refusing to install hook into relative core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
 				}
 				return fmt.Errorf("refusing to install hook into local core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
 			}
 			fmt.Fprintf(errOut, "warning: local core.hooksPath %q points outside repository root\n", sanitize.TerminalText(localHooks))
-		}
-	}
 
-	if globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir); isGlobal {
+		case isGlobal:
+			if !opts.allowGlobal {
+				return fmt.Errorf("refusing to install hook into global core.hooksPath %q (this would affect all Git repositories on this machine); pass --allow-global to override, or configure a local hooks path with: git config --local core.hooksPath .git/hooks", globalHooks)
+			}
+			fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", sanitize.TerminalText(globalHooks))
+			fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
+
+		default:
+			if !opts.allowGlobal {
+				return fmt.Errorf("refusing to install hook into external core.hooksPath %q pointing outside repository root; pass --allow-global to override", absHooksDir)
+			}
+			fmt.Fprintf(errOut, "warning: external core.hooksPath %q points outside repository root\n", sanitize.TerminalText(absHooksDir))
+		}
+	} else if isGlobal {
 		if !opts.allowGlobal {
 			return fmt.Errorf("refusing to install hook into global core.hooksPath %q (this would affect all Git repositories on this machine); pass --allow-global to override, or configure a local hooks path with: git config --local core.hooksPath .git/hooks", globalHooks)
 		}
@@ -103,14 +128,14 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
 	}
 
-	if err := os.MkdirAll(hooksDir, 0755); err != nil {
+	if err := os.MkdirAll(absHooksDir, 0755); err != nil {
 		return fmt.Errorf("failed to create hooks directory: %w", err)
 	}
-	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
+	if err := rejectSymlinkHooksDir(absHooksDir); err != nil {
 		return err
 	}
 
-	hookPath := filepath.Join(hooksDir, "pre-commit")
+	hookPath := filepath.Join(absHooksDir, "pre-commit")
 	if info, statErr := os.Lstat(hookPath); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("security error: refusing to modify symlinked pre-commit hook at %s", hookPath)
@@ -126,7 +151,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 
 		if !opts.force && isEnvguardHookInstalled(string(existing)) {
 			if info.Mode().Perm()&0111 == 0 {
-				if err := writeHookAtomically(hooksDir, hookPath, existing); err != nil {
+				if err := writeHookAtomically(absHooksDir, hookPath, existing); err != nil {
 					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
 				}
 				fmt.Fprintf(out, "! envguard pre-commit hook at %s was not executable; restored permissions (0755)\n", sanitize.TerminalText(hookPath))
@@ -167,7 +192,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 
 	script := shebang + "\n" + buildManagedHookBody(fallbackBin) + "\n"
 
-	if err := writeHookAtomically(hooksDir, hookPath, []byte(script)); err != nil {
+	if err := writeHookAtomically(absHooksDir, hookPath, []byte(script)); err != nil {
 		return err
 	}
 
@@ -206,27 +231,6 @@ func writeHookAtomically(hooksDir, hookPath string, content []byte) error {
 	return nil
 }
 
-func pathAncestors(p string) []string {
-	clean := filepath.Clean(p)
-	if clean == "." || clean == string(filepath.Separator) {
-		return []string{clean}
-	}
-	var chain []string
-	cur := clean
-	for {
-		chain = append(chain, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
-		chain[i], chain[j] = chain[j], chain[i]
-	}
-	return chain
-}
-
 func isSubpathOf(candidate, root string) bool {
 	if root == "" {
 		return false
@@ -240,22 +244,58 @@ func isSubpathOf(candidate, root string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func isHooksPathWithinRepo(candidate, repoDir, repoRoot string) bool {
-	if isSubpathOf(candidate, repoRoot) {
-		return true
+// resolveExistingAncestorSymlinks resolves symlinks on the deepest existing
+// directory prefix of p and re-attaches any non-existent trailing segments.
+// Callers must run rejectSymlinkHooksDir first so only allowed canonical OS
+// mount symlinks (e.g. macOS /var -> /private/var) are normalized.
+func resolveExistingAncestorSymlinks(p string) string {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	if absRepoDir, err := filepath.Abs(repoDir); err == nil && isSubpathOf(candidate, absRepoDir) {
-		return true
+}
+
+func isHooksDirContained(candidate, repoRoot, commonDir string) bool {
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return false
 	}
-	if resolvedRoot, err := filepath.EvalSymlinks(repoRoot); err == nil && resolvedRoot != "" && isSubpathOf(candidate, resolvedRoot) {
-		return true
+	for _, allowed := range []string{repoRoot, commonDir} {
+		if allowed == "" {
+			continue
+		}
+		absAllowed, aErr := filepath.Abs(allowed)
+		if aErr != nil {
+			continue
+		}
+		if isSubpathOf(absCand, absAllowed) {
+			return true
+		}
+		realCand := resolveExistingAncestorSymlinks(absCand)
+		realAllowed := resolveExistingAncestorSymlinks(absAllowed)
+		if isSubpathOf(realCand, realAllowed) {
+			return true
+		}
 	}
 	return false
 }
 
 func rejectSymlinkHooksDir(hooksDir string) error {
-	cleanHooks := filepath.Clean(hooksDir)
-	for _, comp := range pathAncestors(cleanHooks) {
+	prefixes := scanner.RawPathPrefixes(hooksDir)
+	for idx, comp := range prefixes {
+		isFinal := idx == len(prefixes)-1
 		info, err := os.Lstat(comp)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -264,10 +304,10 @@ func rejectSymlinkHooksDir(hooksDir string) error {
 			return fmt.Errorf("failed to inspect hooks path component %s: %w", comp, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if runtime.GOOS == "darwin" && (comp == "/tmp" || comp == "/var") {
+			if scanner.IsAllowedSystemSymlinkAncestor(comp, isFinal) {
 				continue
 			}
-			return fmt.Errorf("security error: refusing to use symlinked path component %s in hooks directory %s", comp, cleanHooks)
+			return fmt.Errorf("security error: refusing to use symlinked path component %s in hooks directory %s", comp, hooksDir)
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("security error: hooks path component %s is not a directory", comp)

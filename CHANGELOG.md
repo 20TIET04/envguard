@@ -2,6 +2,27 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.7] - 2026-12-28
+
+### Security Fixes & Hardening
+- **`envguard init` Effective `core.hooksPath` Containment Across `[include]` / `[includeIf]` & Git Env (`RT4-01`):**
+  - Updated `installPreCommitHookWithOptions` in `cmd/init.go` and `internal/gitutil/git.go` to validate containment against the actual effective hooks directory returned by `git rev-parse --git-path hooks` (which honors `[include]`, `[includeIf]`, and `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS`) rather than relying solely on direct `git config` queries.
+  - Added `gitutil.CommonDir` (`git rev-parse --git-common-dir`) so legitimate `git worktree` setups remain supported while any hooks directory resolving outside both `repoRoot` and `commonDir` (or configured with `~` expansion) fails closed with exit code `2` unless `--allow-global` is explicitly passed.
+  - Added `--includes` to `LocalHooksPath` and `GlobalHooksPath` for accurate diagnostic messaging, and kept symlinked hooks path/ancestor rejection (`rejectSymlinkHooksDir`) enforced unconditionally even with `--allow-global`.
+- **Bounded Lexing for JS/TS Template Literals, ANSI-C `$'...'`, & Multiline Standard Strings (`RT4-02`):**
+  - Hardened `internal/scanner/ignore_lexer.go` to track JS/TS `` `${...}` `` template literal expression nesting with a bounded stack (`maxTemplateNestingDepth = 32`, linear `O(N)` with no backtracking; depth overflow fails closed by disabling `envguard:ignore` for the affected region) so backticks inside nested strings/comments (e.g. `` `${'`'}` ``) cannot prematurely close the template and smuggle inline `envguard:ignore` directives.
+  - Added ANSI-C `$'...'` quote escaping (`\'`, `\\`) for Bash/Shell/direnv `.envrc*` while keeping standard `'...'` non-escaping, and tracked multiline `"..."` / `'...'` string state across lines (native newlines in Rust, Shell, PHP, PowerShell; trailing `\` line continuations in Python, JS/TS, C/C++), ensuring legitimate comments after a closing quote continue to work while directives smuggled inside strings fail closed (`rc=1`).
+  - Expanded `FuzzParseIgnoreDirectiveForLang` seed corpus with template literal, ANSI-C quote, and multiline string smuggling cases.
+- **Raw Path Component `os.Lstat`, Untrusted `TMPDIR`/`HOME` Removal, `.git` & `PWD` Symlink Guards (`RT4-03`):**
+  - Eliminated pre-check `filepath.Clean` folding across `rejectSymlinkTarget`, `ScanDirWithOptions`, `checkConfigHygiene`, `readRegularFileLimited`, `readFileSample`, and `WriteBaseline`, inspecting every raw left-to-right path prefix via `os.Lstat` before any `..` segment can collapse a symlink (`symdir/../target.txt` rejected with `rc=2`, while real non-symlink `./sub/../target.txt` continues to succeed).
+  - Removed trust in `$TMPDIR` (`os.TempDir()`) and `$HOME` (`os.UserHomeDir()`) from symlink ancestor checks, unifying macOS canonical system symlink allowance (`runtime.GOOS == "darwin"` for `/tmp -> private/tmp`, `/var -> private/var`, `/etc -> private/etc` verified via `os.Readlink` when `!isFinal`) into a single shared helper (`scanner.IsAllowedSystemSymlinkAncestor`) used by both `internal/scanner/fs_guard.go` and `cmd/init.go`.
+  - Added `os.Lstat` rejection (`rc=2`) for symlinked `.git` entries across `ScanDir`, `ScanStaged`, and `ScanHistory` (preserving regular `.git` gitdir files used by worktrees/submodules) and validated `$PWD` for non-allowed symlink components when scanning relative targets such as `.` (`cd symrepo && envguard scan .`).
+- **Compound `*.env.<suffix>` & `.envrc.*` Hygiene and Text/Polyglot Coverage (`RT4-04`):**
+  - Unified case-insensitive (`strings.ToLower`) matching in `IsSensitiveEnvFile` and `isTextExtensionPath` across `.env`, `.env.*`, `*.env`, `*.env.*`, `.envrc`, and `.envrc.*`.
+  - Restricted template exemptions (`.example`, `.sample`, `.template`, `.dist`, `.schema`) strictly to the literal final filename suffix (so files like `prod.env.example.local` or `secrets.env.dist.prod` remain flagged by hygiene rules) and strictly to filename hygiene checks without disabling secret content, NUL-padded polyglot, or `>5 MiB` (`SCAN-FILE-TOO-LARGE`) scanning on files such as `app.env.production`, `prod.env.local`, and `prod.env.bak`.
+- **Reproducible Build Flag Consistency:**
+  - Added `-trimpath` to `go build` commands in `.github/workflows/ci.yml` and `action.yml` to match `.github/workflows/release.yml`.
+
 ## [v1.6.6] - 2026-12-28
 
 ### Security Fixes & Hardening

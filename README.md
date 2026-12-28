@@ -31,15 +31,15 @@ $ envguard scan .
 ## Features
 
 - **Secret Scanning (26 Rules + Dual-Threshold Entropy):** Detects AWS (Access/Temp/Secret keys), Azure Storage, GitHub, GitLab, OpenAI, Anthropic, Google/Firebase, Stripe (live keys & `whsec_` webhooks), Twilio, Telegram, Slack tokens & webhooks, Discord webhooks, DigitalOcean, Postman, Shopify, npm, PyPI, Hugging Face, SendGrid, JWTs, `Authorization` headers (`Bearer`/`Basic`), PEM & ASCII-armored PGP private key blocks (`PGP PRIVATE KEY BLOCK`), and database/AMQP/Redis URLs — plus Go `:=`/CamelCase/JSON/env variable detection, special-character passwords, multi-secret line scanning, UTF-16/UTF-32 decoding, and smart false-positive filtering.
-- **Git History Scanning (`--history`):** Streams unique Git blobs via `git cat-file --batch` across every path where each blob appeared (with per-path oversized polyglot checks), uncovering secrets and `.env` / `*.env` / `.envrc` files committed in past revisions — even after deletion or copying from ignored paths — with `--max-commits` and `--no-ignore`.
+- **Git History Scanning (`--history`):** Streams unique Git blobs via `git cat-file --batch` across every path where each blob appeared (with per-path oversized polyglot checks), uncovering secrets and `.env` / `.env.*` / `*.env` / `*.env.*` / `.envrc` / `.envrc.*` files committed in past revisions — even after deletion or copying from ignored paths — with `--max-commits` and `--no-ignore`.
 - **Incremental Adoption via Baselines (`--baseline`):** Snapshot legacy findings as secret-free SHA-256 fingerprints derived from raw secret hashes (`--write-baseline`) so CI fails on any newly introduced or rotated secret.
 - **Config Hygiene Across the Whole Repo:**
-  - Checks `.env`, `*.env` (e.g. `prod.env`), and `.envrc` files at the root **and** in subdirectories against `.gitignore` (with ordered rules, `!` negation, directory prefixes outside Git, `git rm --cached` guidance for force-tracked files, and explicit literal paths in `.envguardignore`) using Go `os.OpenRoot` confinement so symlinks are never traversed. Template files ending in `.example`, `.sample`, `.template`, `.dist`, or `.schema` are exempted from filename-only hygiene alerts while still being scanned for real secrets.
-  - Flags `DEBUG=true` / `*_DEBUG=true` (including `export`, quoted values, and inline comments) in unignored, staged, or historical sensitive `.env` / `*.env` / `.envrc` files (including UTF-16 `.env` files).
+  - Checks `.env`, `.env.*`, `*.env`, `*.env.*` (e.g. `prod.env`, `app.env.production`), `.envrc`, and `.envrc.*` files (case-insensitively) at the root **and** in subdirectories against `.gitignore` (with ordered rules, `!` negation, directory prefixes outside Git, `git rm --cached` guidance for force-tracked files, and explicit literal paths in `.envguardignore`) using Go `os.OpenRoot` confinement and raw pre-clean component `os.Lstat` checks so symlinks (including `symdir/..`, symlinked `.git`, and symlinked `$PWD`) are never traversed. Template files whose literal final suffix is `.example`, `.sample`, `.template`, `.dist`, or `.schema` are exempted from filename-only hygiene alerts while still being scanned for real secrets and oversized/NUL-padded payloads.
+  - Flags `DEBUG=true` / `*_DEBUG=true` (including `export`, quoted values, and inline comments) in unignored, staged, or historical sensitive `.env*` / `*.env*` / `.envrc*` files (including UTF-16 `.env` files).
   - Detects key drift between `.env` and `.env.example` per directory.
   - Audits `docker-compose.yml` / `compose.yml` with bounded, cycle/DAG-safe `yaml.v3` AST parsing for `privileged: true`, `network_mode: host`, mounted `/var/run/docker.sock` and `/run/docker.sock`, `healthcheck.test`, exposed `ports` (including IPv6 wildcards `[::0]` and bounded `${VAR:-default}` expansion), and weak/default passwords, with automatic fail-closed line-based fallback (`SCAN-YAML-LIMIT-EXCEEDED`) when AST complexity limits are hit.
   - Flags oversized text files (>5MB) with `HIGH` severity `SCAN-FILE-TOO-LARGE` (evaluated per path across all four scan modes) and scans printable text extracted from NUL-padded, polyglot, and NUL-split text/executable files with sanitized warnings on `stderr`.
-- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook atomically (checking all ancestor components of `core.hooksPath` for symlinks, refusing global, relative-escaping, tilde-prefixed, or external local `core.hooksPath` by default unless `--allow-global` is passed, verifying/restoring `0755` permissions, `.bak` backups on `--force`, and resolving `envguard` via `PATH` or fallback binary path), all Git subprocess invocations disable `core.fsmonitor`, `textconv`, and external diff helpers, `envguard scan --staged` reads both files and `.envguardignore` strictly from Git index stage `0`, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** (`partialFingerprints`) output enforce checks server-side.
+- **Automatic Git Protection & CI/CD:** `envguard init` installs an enforcing `pre-commit` hook atomically (checking all raw ancestor components of the effective `git rev-parse --git-path hooks` directory for symlinks, verifying containment inside the repository root or `git rev-parse --git-common-dir` for `git worktree` even across `[include]`, `[includeIf]`, and `GIT_CONFIG_*` overrides, refusing global, relative-escaping, tilde-prefixed, or external `core.hooksPath` by default unless `--allow-global` is passed, verifying/restoring `0755` permissions, `.bak` backups on `--force`, and resolving `envguard` via `PATH` or fallback binary path), all Git subprocess invocations disable `core.fsmonitor`, `textconv`, and external diff helpers, `envguard scan --staged` reads both files and `.envguardignore` strictly from Git index stage `0`, and the included **GitHub Action** + `pre-commit` hook + **SARIF 2.1.0** (`partialFingerprints`) output enforce checks server-side.
 
 ## Installation
 
@@ -69,7 +69,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.6.6
+        uses: 20TIET04/envguard@v1.6.7
         with:
           mode: dir # or "history"
           no-ignore: "true" # Recommended for strict CI enforcement (pair with baseline for legacy findings)
@@ -89,7 +89,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.6.6
+    rev: v1.6.7
     hooks:
       - id: envguard
 ```

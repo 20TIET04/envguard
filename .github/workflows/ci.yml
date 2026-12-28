@@ -34,7 +34,7 @@ jobs:
         run: go test -race -v ./...
 
       - name: Build envguard
-        run: go build -o envguard .
+        run: go build -trimpath -o envguard .
 
       - name: Run govulncheck
         run: |

@@ -75,7 +75,35 @@ func RepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to find git root: %w", err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	p := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	absP, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve git root: %w", err)
+	}
+	return absP, nil
+}
+
+// CommonDir returns the absolute path to the repository's common Git directory
+// (git rev-parse --git-common-dir), supporting linked git worktrees.
+func CommonDir(dir string) (string, error) {
+	cmd := gitCommand(dir, "rev-parse", "--git-common-dir")
+	cmd.Stderr = newStderrBuffer()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to locate git common directory: %w", err)
+	}
+	p := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	absP, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve git common directory: %w", err)
+	}
+	return absP, nil
 }
 
 func HooksDir(dir string) (string, error) {
@@ -87,21 +115,39 @@ func HooksDir(dir string) (string, error) {
 	}
 	p := strings.TrimSpace(string(out))
 	if !filepath.IsAbs(p) {
-		p = filepath.Join(dir, p)
+		base := dir
+		if base == "" || base == "." {
+			if wd, wdErr := os.Getwd(); wdErr == nil {
+				base = wd
+			}
+		} else if !filepath.IsAbs(base) {
+			if absBase, absErr := filepath.Abs(base); absErr == nil {
+				base = absBase
+			}
+		}
+		base = strings.TrimRight(base, `/\`)
+		if base != "" {
+			// Concatenate without filepath.Clean so raw intermediate components
+			// (such as symdir/..) remain visible to os.Lstat validation.
+			p = base + string(filepath.Separator) + p
+		} else {
+			p = filepath.Join(dir, p)
+		}
 	}
 	return p, nil
 }
 
-// LocalHooksPath returns the local (or worktree-scoped) core.hooksPath if set in repository config.
+// LocalHooksPath returns the local (or worktree-scoped) core.hooksPath if set in repository config,
+// honoring [include] and [includeIf] directives.
 func LocalHooksPath(dir string) (string, bool) {
-	wtCmd := gitCommand(dir, "config", "--worktree", "--get", "core.hooksPath")
+	wtCmd := gitCommand(dir, "config", "--includes", "--worktree", "--get", "core.hooksPath")
 	wtCmd.Stderr = newStderrBuffer()
 	if out, err := wtCmd.Output(); err == nil {
 		if p := strings.TrimSpace(string(out)); p != "" {
 			return p, true
 		}
 	}
-	cmd := gitCommand(dir, "config", "--local", "--get", "core.hooksPath")
+	cmd := gitCommand(dir, "config", "--includes", "--local", "--get", "core.hooksPath")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
 	if err != nil {
@@ -114,12 +160,13 @@ func LocalHooksPath(dir string) (string, bool) {
 	return p, true
 }
 
-// GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally).
+// GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally),
+// honoring [include] and [includeIf] directives.
 func GlobalHooksPath(dir string) (string, bool) {
 	if _, hasLocal := LocalHooksPath(dir); hasLocal {
 		return "", false
 	}
-	globalCmd := gitCommand(dir, "config", "--global", "--get", "core.hooksPath")
+	globalCmd := gitCommand(dir, "config", "--includes", "--global", "--get", "core.hooksPath")
 	globalCmd.Stderr = newStderrBuffer()
 	if out, err := globalCmd.Output(); err == nil {
 		p := strings.TrimSpace(string(out))
@@ -127,7 +174,7 @@ func GlobalHooksPath(dir string) (string, bool) {
 			return p, true
 		}
 	}
-	systemCmd := gitCommand(dir, "config", "--system", "--get", "core.hooksPath")
+	systemCmd := gitCommand(dir, "config", "--includes", "--system", "--get", "core.hooksPath")
 	systemCmd.Stderr = newStderrBuffer()
 	if out, err := systemCmd.Output(); err == nil {
 		p := strings.TrimSpace(string(out))
