@@ -5,20 +5,72 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
 
+const maxGitStderrBytes = 64 * 1024
+
+// limitedBuffer captures up to max bytes and discards any excess so a chatty
+// git subprocess can never block on stderr or exhaust memory.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func newStderrBuffer() *limitedBuffer {
+	return &limitedBuffer{max: maxGitStderrBytes}
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = l.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}
+
+// gitCommand constructs a hardened git invocation that disables repository
+// fsmonitor hooks, external diff/pager helpers, optional index locks, and
+// interactive terminal prompts.
+func gitCommand(dir string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, 10+len(args))
+	fullArgs = append(fullArgs,
+		"--no-pager",
+		"--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+		"-c", "diff.external=",
+		"-C", dir,
+	)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.Command("git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd
+}
+
 func IsGitRepo(dir string) bool {
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	cmd := gitCommand(dir, "rev-parse", "--is-inside-work-tree")
+	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
 func RepoRoot(dir string) (string, error) {
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
+	cmd := gitCommand(dir, "rev-parse", "--show-toplevel")
+	stderr := newStderrBuffer()
+	cmd.Stderr = stderr
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to find git root: %w", err)
@@ -27,7 +79,8 @@ func RepoRoot(dir string) (string, error) {
 }
 
 func HooksDir(dir string) (string, error) {
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--git-path", "hooks")
+	cmd := gitCommand(dir, "rev-parse", "--git-path", "hooks")
+	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to locate git hooks directory: %w", err)
@@ -39,9 +92,17 @@ func HooksDir(dir string) (string, error) {
 	return p, nil
 }
 
-// LocalHooksPath returns the local core.hooksPath if set in repository config.
+// LocalHooksPath returns the local (or worktree-scoped) core.hooksPath if set in repository config.
 func LocalHooksPath(dir string) (string, bool) {
-	cmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
+	wtCmd := gitCommand(dir, "config", "--worktree", "--get", "core.hooksPath")
+	wtCmd.Stderr = newStderrBuffer()
+	if out, err := wtCmd.Output(); err == nil {
+		if p := strings.TrimSpace(string(out)); p != "" {
+			return p, true
+		}
+	}
+	cmd := gitCommand(dir, "config", "--local", "--get", "core.hooksPath")
+	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", false
@@ -55,18 +116,19 @@ func LocalHooksPath(dir string) (string, bool) {
 
 // GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally).
 func GlobalHooksPath(dir string) (string, bool) {
-	localCmd := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.hooksPath")
-	if out, err := localCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+	if _, hasLocal := LocalHooksPath(dir); hasLocal {
 		return "", false
 	}
-	globalCmd := exec.Command("git", "-C", dir, "config", "--global", "--get", "core.hooksPath")
+	globalCmd := gitCommand(dir, "config", "--global", "--get", "core.hooksPath")
+	globalCmd.Stderr = newStderrBuffer()
 	if out, err := globalCmd.Output(); err == nil {
 		p := strings.TrimSpace(string(out))
 		if p != "" {
 			return p, true
 		}
 	}
-	systemCmd := exec.Command("git", "-C", dir, "config", "--system", "--get", "core.hooksPath")
+	systemCmd := gitCommand(dir, "config", "--system", "--get", "core.hooksPath")
+	systemCmd.Stderr = newStderrBuffer()
 	if out, err := systemCmd.Output(); err == nil {
 		p := strings.TrimSpace(string(out))
 		if p != "" {
@@ -78,10 +140,11 @@ func GlobalHooksPath(dir string) (string, bool) {
 
 // StagedFiles lists staged file paths (A, C, M, R, T), explicitly skipping git submodules (mode 160000).
 func StagedFiles(repoRoot string) ([]string, error) {
-	cmd := exec.Command("git", "-C", repoRoot, "diff", "--cached", "--raw", "--no-renames", "--diff-filter=ACMRT", "-z")
-	var stdout, stderr bytes.Buffer
+	cmd := gitCommand(repoRoot, "diff", "--cached", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRT", "-z")
+	var stdout bytes.Buffer
+	stderr := newStderrBuffer()
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("failed to list staged files: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
@@ -134,10 +197,11 @@ const maxIndexFileSizeBytes = 5 << 20
 // in the Git index without loading its content into memory.
 func StagedFileSize(repoRoot, relPath string) (int64, error) {
 	spec := ":0:" + filepath.ToSlash(relPath)
-	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "-s", spec)
-	var stdout, stderr bytes.Buffer
+	cmd := gitCommand(repoRoot, "cat-file", "-s", spec)
+	var stdout bytes.Buffer
+	stderr := newStderrBuffer()
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return 0, fmt.Errorf("failed to determine staged size for %s: %w (%s)", relPath, err, strings.TrimSpace(stderr.String()))
 	}
@@ -155,13 +219,13 @@ func StagedFileSample(repoRoot, relPath string, maxBytes int64) ([]byte, error) 
 		return nil, nil
 	}
 	spec := ":0:" + filepath.ToSlash(relPath)
-	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "blob", spec)
+	cmd := gitCommand(repoRoot, "cat-file", "blob", spec)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("failed to open pipe for staged sample %s: %w", relPath, err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := newStderrBuffer()
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start git cat-file for %s: %w", relPath, err)
@@ -196,10 +260,11 @@ func StagedFileSample(repoRoot, relPath string, maxBytes int64) ([]byte, error) 
 }
 
 func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
-	cmd := exec.Command("git", "-C", repoRoot, "show", ":0:"+filepath.ToSlash(relPath))
-	var stdout, stderr bytes.Buffer
+	cmd := gitCommand(repoRoot, "cat-file", "blob", ":0:"+filepath.ToSlash(relPath))
+	var stdout bytes.Buffer
+	stderr := newStderrBuffer()
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("failed to read staged content for %s: %w (%s)", relPath, err, strings.TrimSpace(stderr.String()))
 	}
@@ -210,7 +275,8 @@ func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
 // Returns (nil, false, nil) when the file is not tracked or staged in the index.
 func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
 	spec := ":0:" + filepath.ToSlash(relPath)
-	check := exec.Command("git", "-C", repoRoot, "cat-file", "-e", spec)
+	check := gitCommand(repoRoot, "cat-file", "-e", spec)
+	check.Stderr = newStderrBuffer()
 	if err := check.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -253,16 +319,17 @@ func checkIgnoredFiles(dir string, relPaths []string, noIndex bool) (map[string]
 		normalized[i] = filepath.ToSlash(p)
 	}
 
-	args := []string{"-C", dir, "check-ignore"}
+	args := []string{"check-ignore"}
 	if noIndex {
 		args = append(args, "--no-index")
 	}
 	args = append(args, "--stdin", "-z")
-	cmd := exec.Command("git", args...)
+	cmd := gitCommand(dir, args...)
 	cmd.Stdin = strings.NewReader(strings.Join(normalized, "\x00") + "\x00")
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	stderr := newStderrBuffer()
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
 		// git check-ignore exits with 1 when none of the paths are ignored
@@ -293,15 +360,16 @@ func TrackedFiles(dir string, relPaths []string) (map[string]bool, error) {
 		if end > len(relPaths) {
 			end = len(relPaths)
 		}
-		args := make([]string, 0, 5+(end-start))
-		args = append(args, "-C", dir, "--literal-pathspecs", "ls-files", "-z", "--")
+		args := make([]string, 0, 4+(end-start))
+		args = append(args, "--literal-pathspecs", "ls-files", "-z", "--")
 		for _, p := range relPaths[start:end] {
 			args = append(args, filepath.ToSlash(p))
 		}
-		cmd := exec.Command("git", args...)
-		var stdout, stderr bytes.Buffer
+		cmd := gitCommand(dir, args...)
+		var stdout bytes.Buffer
+		stderr := newStderrBuffer()
 		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		cmd.Stderr = stderr
 		if err := cmd.Run(); err != nil {
 			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 		}

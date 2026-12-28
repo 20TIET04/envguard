@@ -78,17 +78,17 @@ func isRegularNonSymlink(p string) (bool, error) {
 }
 
 func CheckConfigHygiene(root string) ([]Finding, error) {
+	if _, err := rejectSymlinkTarget(root, false); err != nil {
+		return nil, err
+	}
 	return checkConfigHygiene(root, LoadIgnoreMatcher(root), ScanOptions{})
 }
 
 func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
 	cleanRoot := filepath.Clean(root)
-	rootInfo, err := os.Lstat(cleanRoot)
+	rootInfo, err := rejectSymlinkTarget(root, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat %s: %w", root, err)
-	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("security error: refusing to scan symlink root %s", root)
+		return nil, err
 	}
 	if !rootInfo.IsDir() {
 		if !rootInfo.Mode().IsRegular() {
@@ -104,6 +104,16 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 		return nil, nil
 	}
 
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open scan root %s: %w", root, err)
+	}
+	defer rootFS.Close()
+
+	return checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, opts)
+}
+
+func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
@@ -181,11 +191,11 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 	}
 
 	for _, rel := range envRelPaths {
-		fullEnvPath := filepath.Join(cleanRoot, filepath.FromSlash(rel))
-		ok, lstatErr := isRegularNonSymlink(fullEnvPath)
+		ok, lstatErr := isRegularNonSymlinkInRoot(rootFS, rel)
 		if lstatErr != nil || !ok {
 			continue
 		}
+		fullEnvPath := filepath.Join(cleanRoot, filepath.FromSlash(rel))
 
 		var ignored bool
 		if isRepo {
@@ -215,7 +225,7 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 				Severity:    SeverityHigh,
 				FixHint:     fixHint,
 			})
-			unsafeFindings, uErr := checkUnsafeEnvFlagsWithOptions(fullEnvPath, rel, opts)
+			unsafeFindings, uErr := checkUnsafeEnvFlagsInRootWithOptions(rootFS, rel, opts)
 			findings = append(findings, unsafeFindings...)
 			if uErr != nil {
 				errs = append(errs, uErr)
@@ -232,13 +242,25 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 	return findings, errors.Join(errs...)
 }
 
+var envTemplateSuffixes = []string{
+	".example",
+	".sample",
+	".template",
+	".dist",
+	".schema",
+}
+
 func IsSensitiveEnvFile(relPath string) bool {
 	base := strings.ToLower(filepath.Base(relPath))
-	switch base {
-	case ".env.example", ".env.sample", ".env.template", ".env.dist":
-		return false
+	for _, suffix := range envTemplateSuffixes {
+		if strings.HasSuffix(base, suffix) && base != suffix {
+			return false
+		}
 	}
-	return base == ".env" || strings.HasPrefix(base, ".env.")
+	if base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	return strings.HasSuffix(base, ".env") && len(base) > len(".env")
 }
 
 func IsDockerComposeFile(relPath string) bool {
@@ -1884,6 +1906,25 @@ func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
 		valPart = valPart[:hashIdx]
 	}
 	return key, strings.TrimSpace(valPart), true
+}
+
+func checkUnsafeEnvFlagsInRootWithOptions(rootFS *os.Root, relPath string, opts ScanOptions) ([]Finding, error) {
+	data, err := readRegularFileLimitedInRoot(rootFS, relPath, maxFileSizeBytes)
+	if err != nil {
+		if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
+			return nil, nil
+		}
+		if errors.Is(err, errFileTooLarge) {
+			warnf("skipping %s for env hygiene check (exceeds %d byte limit)", relPath, maxFileSizeBytes)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read %s: %w", relPath, err)
+	}
+	text, skip := prepareTextContentForPath(data, relPath)
+	if skip {
+		return nil, nil
+	}
+	return checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
 }
 
 func checkUnsafeEnvFlagsWithOptions(envPath, displayPath string, opts ScanOptions) ([]Finding, error) {

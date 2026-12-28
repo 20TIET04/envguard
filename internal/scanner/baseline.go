@@ -77,15 +77,10 @@ func BuildBaseline(findings []Finding) Baseline {
 
 func WriteBaseline(path string, findings []Finding) error {
 	cleanPath := filepath.Clean(path)
-	if info, err := os.Lstat(cleanPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("security error: refusing to write baseline to symlink %s", path)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("security error: refusing to write baseline to non-regular file %s", path)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to inspect baseline path %s: %w", path, err)
+	if info, err := rejectSymlinkTarget(cleanPath, true); err != nil {
+		return err
+	} else if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("security error: refusing to write baseline to non-regular file %s", path)
 	}
 
 	b := BuildBaseline(findings)

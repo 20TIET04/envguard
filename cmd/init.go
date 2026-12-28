@@ -54,23 +54,42 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
+	hooksDir, err := gitutil.HooksDir(repoDir)
+	if err != nil {
+		return err
+	}
+
+	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
+		return err
+	}
+
 	if localHooks, hasLocal := gitutil.LocalHooksPath(repoDir); hasLocal {
 		cleanLocal := filepath.Clean(localHooks)
+		trimmedLocal := strings.TrimSpace(localHooks)
+		isRelative := !filepath.IsAbs(cleanLocal)
 		escapes := false
-		if !filepath.IsAbs(cleanLocal) {
+		if strings.HasPrefix(trimmedLocal, "~") {
+			escapes = true
+		} else if isRelative {
 			if cleanLocal == ".." || strings.HasPrefix(cleanLocal, ".."+string(filepath.Separator)) || strings.HasPrefix(cleanLocal, "../") {
 				escapes = true
 			} else {
 				resolved := filepath.Join(repoRoot, cleanLocal)
-				rel, err := filepath.Rel(repoRoot, resolved)
-				if err != nil || strings.HasPrefix(rel, "..") {
+				if !isHooksPathWithinRepo(resolved, repoDir, repoRoot) {
 					escapes = true
 				}
+			}
+		} else {
+			if !isHooksPathWithinRepo(cleanLocal, repoDir, repoRoot) || !isHooksPathWithinRepo(hooksDir, repoDir, repoRoot) {
+				escapes = true
 			}
 		}
 		if escapes {
 			if !opts.allowGlobal {
-				return fmt.Errorf("refusing to install hook into relative core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
+				if isRelative {
+					return fmt.Errorf("refusing to install hook into relative core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
+				}
+				return fmt.Errorf("refusing to install hook into local core.hooksPath %q pointing outside repository root; pass --allow-global to override", localHooks)
 			}
 			fmt.Fprintf(errOut, "warning: local core.hooksPath %q points outside repository root\n", sanitize.TerminalText(localHooks))
 		}
@@ -82,15 +101,6 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		}
 		fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", sanitize.TerminalText(globalHooks))
 		fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
-	}
-
-	hooksDir, err := gitutil.HooksDir(repoDir)
-	if err != nil {
-		return err
-	}
-
-	if err := rejectSymlinkHooksDir(hooksDir); err != nil {
-		return err
 	}
 
 	if err := os.MkdirAll(hooksDir, 0755); err != nil {
@@ -215,6 +225,32 @@ func pathAncestors(p string) []string {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
 	return chain
+}
+
+func isSubpathOf(candidate, root string) bool {
+	if root == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanCandidate := filepath.Clean(candidate)
+	rel, err := filepath.Rel(cleanRoot, cleanCandidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isHooksPathWithinRepo(candidate, repoDir, repoRoot string) bool {
+	if isSubpathOf(candidate, repoRoot) {
+		return true
+	}
+	if absRepoDir, err := filepath.Abs(repoDir); err == nil && isSubpathOf(candidate, absRepoDir) {
+		return true
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(repoRoot); err == nil && resolvedRoot != "" && isSubpathOf(candidate, resolvedRoot) {
+		return true
+	}
+	return false
 }
 
 func rejectSymlinkHooksDir(hooksDir string) error {

@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "0"
   no-ignore:
-    description: "Disable .envguardignore rules and inline envguard:ignore comments during the scan (true or false)"
+    description: "Disable .envguardignore rules and inline envguard:ignore comments during the scan (true or false; set to \"true\" with baseline for strict CI enforcement)"
     required: false
     default: "false"
   sarif-file:
@@ -45,7 +45,7 @@ runs:
     - name: Set up Go
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
-        go-version: '1.24.x'
+        go-version: '1.26.x'
 
     - name: Build envguard
       shell: bash
