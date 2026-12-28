@@ -76,58 +76,31 @@ var (
 )
 
 func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	parentDir := filepath.Dir(cleanPath)
+	if _, err := rejectSymlinkTarget(parentDir, false); err != nil {
+		return nil, err
+	}
+	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", errSymlinkFile, path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s", errNotRegularFile, path)
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, fmt.Errorf("%w (%d > %d bytes): %s", errFileTooLarge, info.Size(), maxBytes, path)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	if fdInfo, statErr := f.Stat(); statErr != nil {
-		return nil, statErr
-	} else if !fdInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s", errNotRegularFile, path)
-	}
-
-	if maxBytes <= 0 {
-		return io.ReadAll(f)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w (> %d bytes): %s", errFileTooLarge, maxBytes, path)
-	}
-	return data, nil
+	defer parentRoot.Close()
+	return readRegularFileLimitedInRoot(parentRoot, filepath.Base(cleanPath), maxBytes)
 }
 
 func readFileSample(path string, maxLen int) ([]byte, error) {
-	f, err := os.Open(path)
+	cleanPath := filepath.Clean(path)
+	parentDir := filepath.Dir(cleanPath)
+	if _, err := rejectSymlinkTarget(parentDir, false); err != nil {
+		return nil, err
+	}
+	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	buf := make([]byte, maxLen)
-	n, err := io.ReadFull(f, buf)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, err
-	}
-	return buf[:n], nil
+	defer parentRoot.Close()
+	return readFileSampleInRoot(parentRoot, filepath.Base(cleanPath), maxLen)
 }
 
 func shouldSkipOversizedBinary(relPath string, sample []byte) bool {
@@ -238,12 +211,9 @@ func ScanDir(root string) ([]Finding, error) {
 
 func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	cleanRoot := filepath.Clean(root)
-	rootInfo, err := os.Lstat(cleanRoot)
+	rootInfo, err := rejectSymlinkTarget(root, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat %s: %w", root, err)
-	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("security error: refusing to scan symlink root %s", root)
+		return nil, err
 	}
 
 	rules := DefaultRules()
@@ -279,15 +249,21 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		return scanFileContentWithRules(content, displayName, rules, opts, IsSensitiveEnvFile(displayName))
 	}
 
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open scan root %s: %w", root, err)
+	}
+	defer rootFS.Close()
+
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
-		matcher = LoadIgnoreMatcher(cleanRoot)
+		matcher = LoadIgnoreMatcherInRoot(rootFS, cleanRoot)
 	}
 	isRepo := gitutil.IsGitRepo(cleanRoot)
 	var findings []Finding
 	var scanErrs []error
 
-	hygieneFindings, hErr := checkConfigHygiene(cleanRoot, matcher, opts)
+	hygieneFindings, hErr := checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, opts)
 	findings = append(findings, hygieneFindings...)
 	if hErr != nil {
 		scanErrs = append(scanErrs, hErr)
@@ -363,8 +339,11 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if e.size > maxFileSizeBytes {
-			sample, sErr := readFileSample(e.fullPath, 4096)
+			sample, sErr := readFileSampleInRoot(rootFS, e.relPath, 4096)
 			if sErr != nil {
+				if errors.Is(sErr, errSymlinkFile) || errors.Is(sErr, errNotRegularFile) {
+					continue
+				}
 				scanErrs = append(scanErrs, fmt.Errorf("failed to inspect %s: %w", e.relPath, sErr))
 				continue
 			}
@@ -376,7 +355,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			continue
 		}
 
-		content, err := readRegularFileLimited(e.fullPath, maxFileSizeBytes)
+		content, err := readRegularFileLimitedInRoot(rootFS, e.relPath, maxFileSizeBytes)
 		if err != nil {
 			if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
 				continue
@@ -407,6 +386,9 @@ func ScanStaged(dir string) ([]Finding, error) {
 // ScanStagedWithOptions scans only content currently staged in the Git index,
 // decoupled from unstaged working-directory files.
 func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
+	if _, err := rejectSymlinkTarget(dir, false); err != nil {
+		return nil, err
+	}
 	repoRoot, err := gitutil.RepoRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
@@ -508,84 +490,6 @@ func readAllLines(r io.Reader) ([]string, error) {
 	return lines, nil
 }
 
-type commentStyles struct {
-	hash                bool
-	slashSlash          bool
-	blockC              bool
-	html                bool
-	sqlDash             bool
-	backtickEscape      bool
-	singleQuoteNoEscape bool
-	yamlBlocks          bool
-	yamlQuotes          bool
-	tripleQuotes        bool
-	multilineBT         bool
-	heredoc             bool
-}
-
-func isDockerfileName(base, ext string) bool {
-	for _, name := range []string{"dockerfile", "containerfile"} {
-		if base == name || strings.HasPrefix(base, name+".") || ext == "."+name {
-			return true
-		}
-	}
-	return false
-}
-
-func commentStylesForPath(displayPath string) commentStyles {
-	base := strings.ToLower(filepath.Base(displayPath))
-	ext := strings.ToLower(filepath.Ext(base))
-
-	// Dockerfile, Dockerfile.prod, app.dockerfile, Containerfile: '#' comments only,
-	// plus BuildKit heredocs (RUN <<EOF ... EOF).
-	if isDockerfileName(base, ext) {
-		return commentStyles{hash: true, heredoc: true}
-	}
-	// Makefile, .env, .env.local, app.env, prod.env: '#' comments only.
-	if base == "makefile" || strings.HasPrefix(base, ".env") || ext == ".env" {
-		return commentStyles{hash: true}
-	}
-
-	switch ext {
-	case ".json":
-		return commentStyles{}
-	case ".yml", ".yaml":
-		return commentStyles{hash: true, yamlBlocks: true, yamlQuotes: true}
-	case ".sh", ".bash", ".zsh":
-		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true}
-	case ".rb", ".ini", ".cfg", ".conf", ".pl", ".r", ".mk", ".properties", ".ps1":
-		return commentStyles{hash: true}
-	case ".txt":
-		// Plain text has no comment syntax of its own; only accept '#' so that
-		// "// envguard:ignore" cannot silently drop findings from text files.
-		return commentStyles{hash: true}
-	case ".py", ".toml":
-		return commentStyles{hash: true, tripleQuotes: true}
-	case ".go":
-		return commentStyles{slashSlash: true, blockC: true, multilineBT: true}
-	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
-		return commentStyles{slashSlash: true, blockC: true, backtickEscape: true, multilineBT: true}
-	case ".java":
-		// Java 15+ text blocks use """ ... """.
-		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
-	case ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rs", ".zig", ".proto", ".jsonc":
-		return commentStyles{slashSlash: true, blockC: true}
-	case ".kt", ".kts", ".scala", ".groovy", ".swift", ".dart":
-		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
-	case ".php", ".tf", ".tfvars":
-		return commentStyles{hash: true, slashSlash: true, blockC: true}
-	case ".css", ".scss", ".less":
-		return commentStyles{blockC: true}
-	case ".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl":
-		return commentStyles{sqlDash: true, blockC: true}
-	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".vue", ".svelte", ".xhtml":
-		return commentStyles{html: true}
-	default:
-		// Generic text files: allow common comment forms, never POSIX "--".
-		return commentStyles{hash: true, slashSlash: true, blockC: true, html: true, backtickEscape: true}
-	}
-}
-
 func leadingSpaces(line string) int {
 	n := 0
 	for i := 0; i < len(line); i++ {
@@ -633,146 +537,6 @@ func startsYAMLBlockScalar(line string) bool {
 		return false
 	}
 	return yamlBlockScalarPattern.MatchString(clean)
-}
-
-// findTripleQuoteClose returns the index of the closing triple quote q in line
-// starting at from (honouring backslash escapes), or -1 if it is not closed.
-func findTripleQuoteClose(line string, from int, q string) int {
-	for i := from; i < len(line); i++ {
-		if line[i] == '\\' {
-			i++
-			continue
-		}
-		if strings.HasPrefix(line[i:], q) {
-			return i
-		}
-	}
-	return -1
-}
-
-func updateTripleQuoteStateForLang(line, active string, inBlockComment bool, styles commentStyles) (inStringForLine bool, nextActive string, nextBlockComment bool) {
-	cur := active
-	block := inBlockComment
-	inLine := cur != ""
-	inSingle, inDouble, escaped := false, false, false
-	for i := 0; i < len(line); i++ {
-		if block {
-			end := strings.Index(line[i:], "*/")
-			if end == -1 {
-				return inLine, cur, true
-			}
-			block = false
-			i = i + end + 1
-			continue
-		}
-		if cur != "" {
-			end := findTripleQuoteClose(line, i, cur)
-			if end == -1 {
-				return inLine, cur, false
-			}
-			cur = ""
-			i = end + 2
-			continue
-		}
-		ch := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' && (inSingle || inDouble) {
-			escaped = true
-			continue
-		}
-		if !inSingle && !inDouble {
-			if styles.hash && ch == '#' {
-				break
-			}
-			if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
-				break
-			}
-			if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
-				end := strings.Index(line[i+2:], "*/")
-				if end == -1 {
-					return inLine, cur, true
-				}
-				i = i + 2 + end + 1
-				continue
-			}
-		}
-		if !inSingle && !inDouble && (strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`)) {
-			cur = line[i : i+3]
-			i += 2
-			continue
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if ch == '"' && !inSingle {
-			inDouble = !inDouble
-		}
-	}
-	return inLine, cur, block
-}
-
-func updateBacktickState(line string, active bool, inBlockComment bool, styles commentStyles) (startedInBacktick bool, nextActive bool, nextBlockComment bool) {
-	cur := active
-	block := inBlockComment
-	started := cur
-	inSingle, inDouble, escaped := false, false, false
-	for i := 0; i < len(line); i++ {
-		if block {
-			end := strings.Index(line[i:], "*/")
-			if end == -1 {
-				return started, cur, true
-			}
-			block = false
-			i = i + end + 1
-			continue
-		}
-		ch := line[i]
-		if cur {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if styles.backtickEscape && ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '`' {
-				cur = false
-			}
-			continue
-		}
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' && (inSingle || inDouble) {
-			escaped = true
-			continue
-		}
-		if !inSingle && !inDouble {
-			if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
-				break
-			}
-			if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
-				end := strings.Index(line[i+2:], "*/")
-				if end == -1 {
-					return started, cur, true
-				}
-				i = i + 2 + end + 1
-				continue
-			}
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if ch == '"' && !inSingle {
-			inDouble = !inDouble
-		} else if ch == '`' && !inSingle && !inDouble {
-			cur = true
-		}
-	}
-	return started, cur, block
 }
 
 // heredocSpec describes a pending shell heredoc terminator.
@@ -1025,25 +789,23 @@ func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts S
 	var findings []Finding
 
 	var yamlState yamlMultilineState
-	tripleQuote := ""
-	inBacktick := false
-	inBlockComment := false
+	var lexState multilineLexerState
 	var pendingHeredocs []heredocSpec
 
 	for idx, line := range lines {
 		lineNum := idx + 1
-		inMultilineString := false
+		inYAMLOrHeredoc := false
 
 		if styles.yamlBlocks {
 			if yamlState.nextLine(line, styles.yamlQuotes) {
-				inMultilineString = true
+				inYAMLOrHeredoc = true
 			}
 		}
 
 		if styles.heredoc {
 			if len(pendingHeredocs) > 0 {
 				// Heredoc body (or its terminator): never treat as a comment.
-				inMultilineString = true
+				inYAMLOrHeredoc = true
 				h := pendingHeredocs[0]
 				candidate := line
 				if h.stripTabs {
@@ -1057,28 +819,16 @@ func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts S
 			}
 		}
 
-		if styles.tripleQuotes {
-			var startedInTQ bool
-			startedInTQ, tripleQuote, inBlockComment = updateTripleQuoteStateForLang(line, tripleQuote, inBlockComment, styles)
-			if startedInTQ {
-				inMultilineString = true
-			}
-		}
-
-		if styles.multilineBT {
-			var startedInBT bool
-			startedInBT, inBacktick, inBlockComment = updateBacktickState(line, inBacktick, inBlockComment, styles)
-			if startedInBT {
-				inMultilineString = true
-			}
-		}
-
 		var ignoreAll bool
 		var ignoredRules map[string]bool
-		if !opts.NoIgnore && !inMultilineString {
-			ignoreAll, ignoredRules = parseIgnoreDirectiveForLang(line, styles)
-			if ignoreAll {
-				continue
+		if !inYAMLOrHeredoc {
+			startedInMultiline := lexState.inStringAtLineStart()
+			dirAll, dirRules := scanLineIgnoreWithState(line, styles, &lexState)
+			if !opts.NoIgnore && !startedInMultiline {
+				ignoreAll, ignoredRules = dirAll, dirRules
+				if ignoreAll {
+					continue
+				}
 			}
 		}
 
@@ -1179,121 +929,6 @@ func shouldIgnoreRuleForPath(line, ruleID, displayPath string) bool {
 		return true
 	}
 	return ignoredRules[strings.ToUpper(ruleID)]
-}
-
-func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[string]bool) {
-	if !styles.hash && !styles.slashSlash && !styles.blockC && !styles.html && !styles.sqlDash {
-		return false, nil
-	}
-
-	inSingle := false
-	inDouble := false
-	inBacktick := false
-	escaped := false
-
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' && (inDouble || (inSingle && !styles.singleQuoteNoEscape) || (inBacktick && styles.backtickEscape)) {
-			escaped = true
-			continue
-		}
-		if styles.tripleQuotes && !inSingle && !inDouble && !inBacktick &&
-			(strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`)) {
-			q := line[i : i+3]
-			end := findTripleQuoteClose(line, i+3, q)
-			if end == -1 {
-				// Unterminated on this line: the remainder is string content.
-				return false, nil
-			}
-			i = end + 2
-			continue
-		}
-		if ch == '\'' && !inDouble && !inBacktick {
-			inSingle = !inSingle
-			continue
-		}
-		if ch == '"' && !inSingle && !inBacktick {
-			inDouble = !inDouble
-			continue
-		}
-		if ch == '`' && !inSingle && !inDouble {
-			inBacktick = !inBacktick
-			continue
-		}
-		if inSingle || inDouble || inBacktick {
-			continue
-		}
-
-		if styles.hash && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
-			return matchIgnoreCommentBody(line[i+1:])
-		}
-
-		if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
-			if i == 0 || line[i-1] != ':' {
-				return matchIgnoreCommentBody(line[i+2:])
-			}
-		}
-
-		if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
-			end := strings.Index(line[i+2:], "*/")
-			if end != -1 {
-				body := line[i+2 : i+2+end]
-				if all, rules := matchIgnoreCommentBody(body); all || len(rules) > 0 {
-					return all, rules
-				}
-				i = i + 2 + end + 1
-				continue
-			}
-			return matchIgnoreCommentBody(line[i+2:])
-		}
-
-		if styles.html && ch == '<' && strings.HasPrefix(line[i:], "<!--") {
-			end := strings.Index(line[i+4:], "-->")
-			if end != -1 {
-				body := line[i+4 : i+4+end]
-				if all, rules := matchIgnoreCommentBody(body); all || len(rules) > 0 {
-					return all, rules
-				}
-				i = i + 4 + end + 2
-				continue
-			}
-			return matchIgnoreCommentBody(line[i+4:])
-		}
-
-		if styles.sqlDash && ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
-				return matchIgnoreCommentBody(line[i+2:])
-			}
-		}
-	}
-
-	return false, nil
-}
-
-func matchIgnoreCommentBody(body string) (bool, map[string]bool) {
-	trimmed := strings.TrimSpace(body)
-	m := ignoreDirectivePattern.FindStringSubmatch(trimmed)
-	if len(m) == 0 {
-		return false, nil
-	}
-	if m[1] == "" {
-		return true, nil
-	}
-	rules := make(map[string]bool)
-	for _, part := range strings.Split(m[1], ",") {
-		id := strings.ToUpper(strings.TrimSpace(part))
-		if id != "" {
-			rules[id] = true
-		}
-	}
-	if len(rules) == 0 {
-		return false, nil
-	}
-	return false, rules
 }
 
 func prepareTextContent(data []byte) ([]byte, bool) {

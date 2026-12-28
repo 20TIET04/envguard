@@ -28,7 +28,8 @@ type HistoryBlob struct {
 // with every distinct path at which each blob appeared (mapped to the oldest
 // commit that introduced it at that path). Submodules (mode 160000) are skipped.
 func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
-	check := exec.Command("git", "-C", repoRoot, "rev-list", "--all", "--max-count=1")
+	check := gitCommand(repoRoot, "rev-list", "--all", "--max-count=1")
+	check.Stderr = newStderrBuffer()
 	checkOut, checkErr := check.Output()
 	if checkErr != nil {
 		var exitErr *exec.ExitError
@@ -42,9 +43,9 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 	}
 
 	args := []string{
-		"-C", repoRoot,
 		"log", "--all", "--root", "-m",
 		"--raw", "--no-renames", "--no-abbrev",
+		"--no-ext-diff", "--no-textconv",
 		"--diff-filter=ACMRT", "-z",
 		"--format=ENVGUARD_COMMIT:%H",
 	}
@@ -52,13 +53,13 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 		args = append(args, "-n", strconv.Itoa(maxCommits))
 	}
 
-	cmd := exec.Command("git", args...)
+	cmd := gitCommand(repoRoot, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("failed to open git log pipe: %w", err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := newStderrBuffer()
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start git log: %w", err)
@@ -120,6 +121,7 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 				break
 			}
 			if !ok1 {
+				scanErr = io.ErrUnexpectedEOF
 				break
 			}
 			dstPath, ok2, err2 := readNULToken()
@@ -128,6 +130,7 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 				break
 			}
 			if !ok2 {
+				scanErr = io.ErrUnexpectedEOF
 				break
 			}
 			filePath = dstPath
@@ -138,6 +141,7 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 				break
 			}
 			if !ok1 {
+				scanErr = io.ErrUnexpectedEOF
 				break
 			}
 			filePath = p
@@ -157,6 +161,12 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 		pathMap[filePath] = currentCommit
 	}
 
+	if scanErr != nil {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
 	waitErr := cmd.Wait()
 	if scanErr != nil {
 		return nil, fmt.Errorf("error reading git log output: %w", scanErr)
@@ -190,19 +200,22 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 		return nil
 	}
 
-	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "--batch")
+	cmd := gitCommand(repoRoot, "cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("failed to open cat-file stdin: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return fmt.Errorf("failed to open cat-file stdout: %w", err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := newStderrBuffer()
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return fmt.Errorf("failed to start git cat-file: %w", err)
 	}
 
@@ -228,6 +241,7 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 	br := bufio.NewReaderSize(stdout, 64*1024)
 	var cbErrs []error
 	var readErr error
+	completed := 0
 
 	for range shas {
 		header, err := br.ReadString('\n')
@@ -241,6 +255,8 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 			break
 		}
 		if fields[1] == "missing" {
+			cbErrs = append(cbErrs, fmt.Errorf("missing git blob %s", fields[0]))
+			completed++
 			continue
 		}
 		if len(fields) < 3 {
@@ -267,6 +283,17 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 			readErr = fmt.Errorf("failed reading blob terminator for %s: %w", fields[0], err)
 			break
 		}
+		completed++
+	}
+
+	earlyAbort := readErr != nil || completed < len(shas)
+	if earlyAbort {
+		// Unblock any blocked child stdout write and writer-goroutine stdin write
+		// before waiting on writeErrCh or cmd.Wait().
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 	}
 
 	writeErr := <-writeErrCh
@@ -277,10 +304,10 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 	if readErr != nil {
 		allErrs = append(allErrs, readErr)
 	}
-	if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+	if !earlyAbort && writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
 		allErrs = append(allErrs, fmt.Errorf("failed writing to cat-file: %w", writeErr))
 	}
-	if waitErr != nil {
+	if !earlyAbort && waitErr != nil {
 		allErrs = append(allErrs, fmt.Errorf("git cat-file failed: %w (%s)", waitErr, strings.TrimSpace(stderr.String())))
 	}
 	return errors.Join(allErrs...)

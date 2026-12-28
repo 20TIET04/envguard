@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,18 @@ type IgnoreMatcher struct {
 func LoadIgnoreMatcher(root string) *IgnoreMatcher {
 	ignorePath := filepath.Join(root, ".envguardignore")
 	data, err := readRegularFileLimited(ignorePath, maxFileSizeBytes)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
+		}
+		return &IgnoreMatcher{}
+	}
+	return LoadIgnoreMatcherFromReader(bytes.NewReader(data))
+}
+
+func LoadIgnoreMatcherInRoot(rootFS *os.Root, displayRoot string) *IgnoreMatcher {
+	ignorePath := filepath.Join(displayRoot, ".envguardignore")
+	data, err := readRegularFileLimitedInRoot(rootFS, ".envguardignore", maxFileSizeBytes)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
 			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)

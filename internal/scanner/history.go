@@ -20,6 +20,9 @@ func ScanHistory(dir string, maxCommits int) ([]Finding, error) {
 }
 
 func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) {
+	if _, err := rejectSymlinkTarget(dir, false); err != nil {
+		return nil, err
+	}
 	repoRoot, err := gitutil.RepoRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
@@ -81,10 +84,10 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				return fmt.Errorf("failed to inspect history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
 			}
-			if shouldSkipOversizedBinary(paths[0].Path, sample[:n]) {
-				return nil
-			}
 			for _, hp := range paths {
+				if shouldSkipOversizedBinary(hp.Path, sample[:n]) {
+					continue
+				}
 				warnf("skipping history file %s@%s (%d bytes exceeds %d byte limit)", hp.Path, shortCommit(hp.Commit), size, maxFileSizeBytes)
 				f := oversizedFileFinding(hp.Path, size)
 				f.Commit = hp.Commit

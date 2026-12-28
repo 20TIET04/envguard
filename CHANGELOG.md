@@ -2,6 +2,31 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [v1.6.6] - 2026-12-28
+
+### Security Fixes & Hardening
+- **Git Subprocess Hardening (`EG-19`):**
+  - Centralized all Git invocations in `internal/gitutil` through `gitCommand`, passing `--no-pager`, `--no-optional-locks`, `-c core.fsmonitor=false`, `-c core.pager=cat`, `-c diff.external=`, and `GIT_TERMINAL_PROMPT=0` so scanning an untrusted repository checkout cannot execute `.git/config` `core.fsmonitor` binaries or external diff drivers.
+  - Added `--no-ext-diff --no-textconv` to `git diff` / `git log` calls, switched `StagedFileContent` from `git show` to plumbing `git cat-file blob`, checked `--worktree` config in `LocalHooksPath`, and bounded subprocess `stderr` capture to 64 KiB (`limitedBuffer`).
+- **History Multi-Path Oversized Polyglot Bypass Fix (`EG-01`):**
+  - Evaluated `shouldSkipOversizedBinary(hp.Path, sample[:n])` per path inside the `for _, hp := range paths` loop in `ScanHistoryWithOptions` instead of only checking `paths[0].Path`, preventing an oversized (>5 MiB) polyglot text/code file from bypassing `SCAN-FILE-TOO-LARGE` when an identical blob SHA also existed at a binary extension path.
+- **Language-Aware `envguard:ignore` Lexer Hardening & Fuzzing (`EG-02`):**
+  - Rebuilt inline `envguard:ignore` comment parsing in `internal/scanner/ignore_lexer.go` (`scanLineIgnoreWithState` / `parseIgnoreDirectiveForLang`) to prevent string/comment state inversion across Rust lifetimes (`'static`) and raw strings (`r"..."`, `r#"..."#`), C# verbatim strings (`@"..."`, `$@"..."`, `@$"..."`), C++14 digit separators (`1'000`) and raw strings (`R"delim(...)delim"`), TOML literal strings (`'C:\'`), Kotlin/Scala/C# non-escaping triple-quoted raw strings (`"""..."""`), and PowerShell backtick-escaped strings, `<# ... #>` block comments, and `@"..."@` here-strings.
+  - Added `FuzzParseIgnoreDirectiveForLang` fuzz target testing single-line, multiline, JSON, and anti-smuggling invariants across 20 file formats.
+- **Intermediate Symlink Traversal & `os.OpenRoot` Confinement (`EG-03`):**
+  - Bumped `go.mod` minimum version to `go 1.24` and adopted `*os.Root` (`os.OpenRoot`) for confined directory/file reads across directory scanning, single-file scanning, `.gitignore` / `.envguardignore` loading, `.env` hygiene checks, and Docker Compose analysis.
+  - Added full ancestor `os.Lstat` chain validation (`rejectSymlinkTarget`) across `ScanDirWithOptions`, `checkConfigHygiene`, `ScanStagedWithOptions`, `ScanHistoryWithOptions`, `LoadBaseline`, and `WriteBaseline` so intermediate symlink directories and symlinked roots fail closed with exit code `2`.
+- **Fail-Closed `git cat-file --batch` Pipe & Stream Handling (`EG-04`):**
+  - Updated `ReadBlobsBatch` and `HistoryBlobs` to close `stdout` and terminate the `git` subprocess before waiting on the stdin writer goroutine whenever an early parse or stream error occurs, eliminating a pipe deadlock when >64 KiB of SHAs remain queued on stdin.
+  - Treated unexpected `"missing"` responses in `ReadBlobsBatch` and truncated NUL records (`io.ErrUnexpectedEOF`) in `HistoryBlobs` as hard errors instead of silently skipping blobs.
+- **`envguard init` Local Escaping & Tilde `core.hooksPath` Enforcement (`EG-05`):**
+  - Checked all ancestor components of `hooksDir` for symlinks prior to local/global classification, and required `--allow-global` whenever a local or worktree `core.hooksPath` uses `~` expansion or resolves outside the repository root (including external absolute paths).
+- **Sensitive `.env` / `*.env` / `.envrc` Filename Hygiene Policy (`EG-06`):**
+  - Expanded `IsSensitiveEnvFile` to treat `.env`, `*.env` (e.g. `prod.env`), and `.envrc` as sensitive across working-tree, `--staged`, and `--history` hygiene checks while exempting template suffixes (`.example`, `.sample`, `.template`, `.dist`, `.schema`) strictly from filename-based hygiene rules without skipping secret content scanning.
+- **CI/CD Least-Privilege Permissions & Patched Go 1.26 Toolchain (`EG-10`):**
+  - Split `.github/workflows/release.yml` into a read-only `build` job (`permissions: contents: read`) and an isolated `publish` job (`permissions: contents: write`) pinned to verified 40-char commit SHAs.
+  - Upgraded `ci.yml`, `release.yml`, and `action.yml` to Go `1.26.x`, updated pinned `staticcheck` to `2026.2.2`, and added pinned `govulncheck@v1.11.0` checks (both source `./...` and `-mode=binary`).
+
 ## [v1.6.5] - 2026-12-27
 
 ### Security Fixes & DoS Hardening

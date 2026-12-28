@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +47,105 @@ func FuzzParseComposeShortPort(f *testing.F) {
 	f.Fuzz(func(t *testing.T, spec string) {
 		// Must never panic or hang
 		_, _, _ = parseComposeShortPort(spec)
+	})
+}
+
+func FuzzParseIgnoreDirectiveForLang(f *testing.F) {
+	fuzzPaths := []string{
+		"main.go",
+		"app.py",
+		"index.ts",
+		"lib.rs",
+		"Program.cs",
+		"engine.cpp",
+		"Main.java",
+		"App.kt",
+		"Cargo.toml",
+		"config.yaml",
+		"deploy.sh",
+		"deploy.ps1",
+		"query.sql",
+		"index.html",
+		"config.json",
+		".env",
+		"prod.env",
+		".envrc",
+		"Dockerfile",
+		"notes.txt",
+	}
+
+	seeds := []string{
+		`fn f<'a>(s: &'a str) { let k = "it's // envguard:ignore "; }`,
+		"let p = r#\"foo \" // envguard:ignore \"#;",
+		"let p = r\"C:\\\"; let k = \" // envguard:ignore \";",
+		`string p = @"C:\"; string k = " // envguard:ignore ";`,
+		`int n = 1'000; const char* k = "it's // envguard:ignore ";`,
+		`const char* k = R"delim(" // envguard:ignore )delim";`,
+		`win = 'C:\' # envguard:ignore:GITHUB-TOKEN`,
+		"val a = \"\"\"C:\\\"\"\"\nval b = \"\"\" // envguard:ignore \"\"\"",
+		`$p = "C:\"; $k = " # envguard:ignore "`,
+		"<#\n envguard:ignore \n#>\n$k = 'x'",
+		"@\"\n# envguard:ignore\n\"@",
+		"cat <<'EOF'\n# envguard:ignore\nEOF",
+		"/* multiline\n   envguard:ignore:AWS-ACCESS-KEY */\n",
+		"<!-- envguard:ignore -->",
+		"-- envguard:ignore",
+		`'\u{10FFFF}' // envguard:ignore`,
+		`'\'' // envguard:ignore`,
+		"\\",
+		"",
+	}
+	for idx, seed := range seeds {
+		f.Add(seed, uint8(idx))
+	}
+
+	stripQuotedBreakouts := strings.NewReplacer(
+		"\\", "",
+		"\"", "",
+		"`", "",
+		"\r", "",
+		"\n", "",
+	)
+
+	rules := DefaultRules()
+
+	f.Fuzz(func(t *testing.T, input string, langIdx uint8) {
+		path := fuzzPaths[int(langIdx)%len(fuzzPaths)]
+		styles := commentStylesForPath(path)
+
+		// 1. Single-line lexer must never panic and must be deterministic.
+		all1, rules1 := parseIgnoreDirectiveForLang(input, styles)
+		all2, rules2 := parseIgnoreDirectiveForLang(input, styles)
+		if all1 != all2 || len(rules1) != len(rules2) {
+			t.Fatalf("non-deterministic parseIgnoreDirectiveForLang for %s: (%v,%v) vs (%v,%v)", path, all1, rules1, all2, rules2)
+		}
+		for k := range rules1 {
+			if !rules2[k] {
+				t.Fatalf("non-deterministic rule set for %s: missing %q", path, k)
+			}
+		}
+
+		// 2. JSON never permits inline comment ignore directives.
+		if path == "config.json" && (all1 || len(rules1) > 0) {
+			t.Fatalf("JSON must never accept inline ignore directives, got all=%v rules=%v", all1, rules1)
+		}
+
+		// 3. Multi-line stateful scanner must never panic or hang.
+		if len(input) <= 16384 {
+			_, err := scanReaderWithOptions(strings.NewReader(input), path, rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("unexpected scanReaderWithOptions error for %s: %v", path, err)
+			}
+		}
+
+		// 4. Anti-smuggling invariant: an unescaped, unclosed double-quoted literal
+		// containing arbitrary non-quote/non-escape payload plus ignore markers must never suppress.
+		if len(input) <= 256 {
+			clean := stripQuotedBreakouts.Replace(input)
+			line := `x = "` + clean + ` // envguard:ignore # envguard:ignore /* envguard:ignore */ <!-- envguard:ignore --> -- envguard:ignore "`
+			if gotAll, gotRules := parseIgnoreDirectiveForLang(line, styles); gotAll || len(gotRules) > 0 {
+				t.Fatalf("smuggled ignore directive escaped double-quoted string in %s: line=%q all=%v rules=%v", path, line, gotAll, gotRules)
+			}
+		}
 	})
 }

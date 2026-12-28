@@ -1,0 +1,638 @@
+package scanner
+
+import (
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
+
+type commentStyles struct {
+	hash                bool
+	slashSlash          bool
+	blockC              bool
+	blockPS             bool // PowerShell <# ... #>
+	html                bool
+	sqlDash             bool
+	backtickQuote       bool // `...` string/template/command literal
+	backtickEscape      bool // \` escape inside `...`
+	doubleQuotePS       bool // PowerShell "..." uses ` escape instead of \
+	singleQuoteNoEscape bool // '...' has no \ escape (POSIX sh, TOML, PowerShell, SQL)
+	yamlBlocks          bool
+	yamlQuotes          bool
+	tripleQuotes        bool // """...""" and '''...'''
+	tripleNoEscape      bool // """...""" has no \ escape (Kotlin, Scala, C#)
+	tomlTriple          bool // """...""" allows \, '''...''' has no \ escape
+	multilineBT         bool // `...` spans multiple lines (Go, JS/TS)
+	heredoc             bool
+	rustSyntax          bool // Rust lifetimes 'a vs 'c' char literals, r#"..."# raw strings
+	csharpVerbatim      bool // C# @"..." / $@"..." / @$"..." verbatim strings
+	cppSyntax           bool // C/C++ digit separators 1'000 and R"delim(...)delim" raw strings
+	psHereString        bool // PowerShell @"...\n"@ and @'...\n'@ here-strings
+}
+
+func isDockerfileName(base, ext string) bool {
+	for _, name := range []string{"dockerfile", "containerfile"} {
+		if base == name || strings.HasPrefix(base, name+".") || ext == "."+name {
+			return true
+		}
+	}
+	return false
+}
+
+func commentStylesForPath(displayPath string) commentStyles {
+	base := strings.ToLower(filepath.Base(displayPath))
+	ext := strings.ToLower(filepath.Ext(base))
+
+	// Dockerfile, Dockerfile.prod, app.dockerfile, Containerfile: '#' comments only,
+	// plus BuildKit heredocs (RUN <<EOF ... EOF).
+	if isDockerfileName(base, ext) {
+		return commentStyles{hash: true, heredoc: true, backtickQuote: true}
+	}
+	if base == ".envrc" {
+		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true, backtickQuote: true}
+	}
+	// Makefile, .env, .env.local, app.env, prod.env: '#' comments only.
+	if base == "makefile" || strings.HasPrefix(base, ".env") || ext == ".env" {
+		return commentStyles{hash: true}
+	}
+
+	switch ext {
+	case ".json":
+		return commentStyles{}
+	case ".yml", ".yaml":
+		return commentStyles{hash: true, yamlBlocks: true, yamlQuotes: true}
+	case ".sh", ".bash", ".zsh":
+		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true, backtickQuote: true}
+	case ".ps1":
+		return commentStyles{
+			hash:                true,
+			blockPS:             true,
+			doubleQuotePS:       true,
+			singleQuoteNoEscape: true,
+			psHereString:        true,
+		}
+	case ".rb", ".ini", ".cfg", ".conf", ".pl", ".r", ".mk", ".properties":
+		return commentStyles{hash: true}
+	case ".txt":
+		// Plain text has no comment syntax of its own; only accept '#' so that
+		// "// envguard:ignore" cannot silently drop findings from text files.
+		return commentStyles{hash: true}
+	case ".py":
+		return commentStyles{hash: true, tripleQuotes: true}
+	case ".toml":
+		return commentStyles{hash: true, singleQuoteNoEscape: true, tripleQuotes: true, tomlTriple: true}
+	case ".go":
+		return commentStyles{slashSlash: true, blockC: true, backtickQuote: true, multilineBT: true}
+	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
+		return commentStyles{slashSlash: true, blockC: true, backtickQuote: true, backtickEscape: true, multilineBT: true}
+	case ".java":
+		// Java 15+ text blocks use """ ... """.
+		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
+	case ".rs":
+		return commentStyles{slashSlash: true, blockC: true, rustSyntax: true}
+	case ".cs":
+		return commentStyles{slashSlash: true, blockC: true, csharpVerbatim: true, tripleQuotes: true, tripleNoEscape: true}
+	case ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx":
+		return commentStyles{slashSlash: true, blockC: true, cppSyntax: true}
+	case ".zig", ".proto", ".jsonc":
+		return commentStyles{slashSlash: true, blockC: true}
+	case ".kt", ".kts", ".scala":
+		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true, tripleNoEscape: true, backtickQuote: true}
+	case ".groovy", ".swift", ".dart":
+		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
+	case ".php":
+		return commentStyles{hash: true, slashSlash: true, blockC: true, backtickQuote: true}
+	case ".tf", ".tfvars", ".hcl":
+		return commentStyles{hash: true, slashSlash: true, blockC: true}
+	case ".css", ".scss", ".less":
+		return commentStyles{blockC: true}
+	case ".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl":
+		return commentStyles{sqlDash: true, blockC: true, singleQuoteNoEscape: true, backtickQuote: true}
+	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".vue", ".svelte", ".xhtml":
+		return commentStyles{html: true, backtickQuote: true}
+	default:
+		// Generic text files: allow common comment forms, never POSIX "--".
+		return commentStyles{hash: true, slashSlash: true, blockC: true, html: true, backtickQuote: true, backtickEscape: true}
+	}
+}
+
+type multilineLexerState struct {
+	inBlockComment   bool
+	inPSBlockComment bool
+	psHereQuote      byte
+	tripleQuote      string
+	inBacktick       bool
+	inRustRaw        bool
+	rustRawHashes    int
+	inCSharpVerbatim bool
+	inCppRaw         bool
+	cppRawDelim      string
+}
+
+func (s *multilineLexerState) inStringAtLineStart() bool {
+	return s.psHereQuote != 0 ||
+		s.tripleQuote != "" ||
+		s.inBacktick ||
+		s.inRustRaw ||
+		s.inCSharpVerbatim ||
+		s.inCppRaw
+}
+
+func isASCIIIdentContinue(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func hasRepeatedChar(s string, pos int, ch byte, count int) bool {
+	if count == 0 {
+		return true
+	}
+	if pos < 0 || pos+count > len(s) {
+		return false
+	}
+	for k := 0; k < count; k++ {
+		if s[pos+k] != ch {
+			return false
+		}
+	}
+	return true
+}
+
+// matchRustRawStringStart checks if line[i:] starts r"...", r#"..."#, br#"..."#, or cr#"..."#.
+func matchRustRawStringStart(line string, i int) (hashes int, openEnd int, ok bool) {
+	if i > 0 && isASCIIIdentContinue(line[i-1]) {
+		return 0, 0, false
+	}
+	j := i
+	switch {
+	case line[j] == 'r':
+		j++
+	case (line[j] == 'b' || line[j] == 'c') && j+1 < len(line) && line[j+1] == 'r':
+		j += 2
+	default:
+		return 0, 0, false
+	}
+	h := 0
+	for j < len(line) && line[j] == '#' {
+		h++
+		j++
+	}
+	if j < len(line) && line[j] == '"' {
+		return h, j + 1, true
+	}
+	return 0, 0, false
+}
+
+// skipRustCharOrLifetime advances past a Rust character literal ('x', '\n', '\x7f', '\u{...}')
+// or skips just the leading apostrophe of a Rust lifetime/label ('a, 'static, '_).
+func skipRustCharOrLifetime(line string, i int) int {
+	if i+2 < len(line) {
+		if line[i+1] == '\\' {
+			// Escape sequence inside char literal: closed within at most 11 bytes ('\u{10FFFF}')
+			limit := i + 13
+			if limit > len(line) {
+				limit = len(line)
+			}
+			for j := i + 2; j < limit; j++ {
+				if j == i+2 && line[j] == '\'' {
+					// '\'' escaped single quote requires closing '\'' at i+3
+					if j+1 < len(line) && line[j+1] == '\'' {
+						return j + 2
+					}
+					break
+				}
+				if line[j] == '\'' {
+					return j + 1
+				}
+			}
+			return i + 1
+		}
+		if line[i+1] != '\'' {
+			_, sz := utf8.DecodeRuneInString(line[i+1:])
+			if sz > 0 && i+1+sz < len(line) && line[i+1+sz] == '\'' {
+				return i + 1 + sz + 1
+			}
+		}
+	}
+	return i + 1
+}
+
+// matchCSharpVerbatimStart matches @", $@", or @$" starting at line[i].
+func matchCSharpVerbatimStart(line string, i int) (openEnd int, ok bool) {
+	if strings.HasPrefix(line[i:], `@"`) {
+		return i + 2, true
+	}
+	if strings.HasPrefix(line[i:], `$@"`) || strings.HasPrefix(line[i:], `@$"`) {
+		return i + 3, true
+	}
+	return 0, false
+}
+
+// isCppDigitSeparator reports whether line[i] (where line[i] == '\”) is a C++14
+// numeric digit separator (e.g. 1'000, 0xFF'FF, 0b1010'0101) rather than a char literal.
+func isCppDigitSeparator(line string, i int) bool {
+	if i <= 0 || i+1 >= len(line) {
+		return false
+	}
+	if !isASCIIIdentContinue(line[i-1]) || !isASCIIIdentContinue(line[i+1]) {
+		return false
+	}
+	// Walk backward to the start of the numeric/identifier token; C/C++ numeric
+	// literals always begin with an ASCII digit '0'..'9' (whereas L'x', u8'x' begin with a letter).
+	k := i - 1
+	for k > 0 && (isASCIIIdentContinue(line[k-1]) || line[k-1] == '\'') {
+		k--
+	}
+	return line[k] >= '0' && line[k] <= '9'
+}
+
+// matchCppRawStringStart checks if line[i:] starts R"delim(... or (u8|u|U|L)R"delim(...
+func matchCppRawStringStart(line string, i int) (delim string, openEnd int, ok bool) {
+	if i > 0 && isASCIIIdentContinue(line[i-1]) {
+		return "", 0, false
+	}
+	j := i
+	switch {
+	case strings.HasPrefix(line[j:], "u8R\""):
+		j += 4
+	case strings.HasPrefix(line[j:], "LR\"") || strings.HasPrefix(line[j:], "uR\"") || strings.HasPrefix(line[j:], "UR\""):
+		j += 3
+	case strings.HasPrefix(line[j:], "R\""):
+		j += 2
+	default:
+		return "", 0, false
+	}
+	// Per C++11 [lex.string], d-char-sequence is 0..16 chars excluding ' ', '(', ')', '\\', '\t', '\v', '\f', '\n'.
+	startDelim := j
+	for j < len(line) && j-startDelim <= 16 {
+		c := line[j]
+		if c == '(' {
+			return line[startDelim:j], j + 1, true
+		}
+		if c <= ' ' || c == ')' || c == '\\' || c == '"' {
+			return "", 0, false
+		}
+		j++
+	}
+	return "", 0, false
+}
+
+func tripleQuoteAllowsBackslashEscape(q string, styles commentStyles) bool {
+	if styles.tripleNoEscape {
+		return false
+	}
+	if styles.tomlTriple && q == "'''" {
+		return false
+	}
+	return true
+}
+
+// scanLineIgnoreWithState updates state across a single source line and returns
+// any valid inline envguard:ignore directive encountered outside strings.
+func scanLineIgnoreWithState(line string, styles commentStyles, state *multilineLexerState) (bool, map[string]bool) {
+	var foundAll bool
+	var foundRules map[string]bool
+	recordComment := func(body string) bool {
+		if foundAll || len(foundRules) > 0 {
+			return true
+		}
+		all, rules := matchIgnoreCommentBody(body)
+		if all || len(rules) > 0 {
+			foundAll = all
+			foundRules = rules
+			return true
+		}
+		return false
+	}
+
+	// PowerShell multiline here-string continuation: closes only when a line begins with "@ or '@.
+	if state.psHereQuote != 0 {
+		closer := string([]byte{state.psHereQuote, '@'})
+		if strings.HasPrefix(line, closer) {
+			state.psHereQuote = 0
+			// Parse anything after closing "@ / '@ (e.g. trailing # envguard:ignore comment).
+			return scanLineIgnoreFromIndex(line, 2, styles, state, &foundAll, &foundRules, recordComment)
+		}
+		return false, nil
+	}
+
+	return scanLineIgnoreFromIndex(line, 0, styles, state, &foundAll, &foundRules, recordComment)
+}
+
+func scanLineIgnoreFromIndex(
+	line string,
+	startIdx int,
+	styles commentStyles,
+	state *multilineLexerState,
+	foundAll *bool,
+	foundRules *map[string]bool,
+	recordComment func(string) bool,
+) (bool, map[string]bool) {
+	i := startIdx
+	for i < len(line) {
+		// 1. Active C-style /* ... */ block comment
+		if state.inBlockComment {
+			end := strings.Index(line[i:], "*/")
+			if end == -1 {
+				recordComment(line[i:])
+				return *foundAll, *foundRules
+			}
+			recordComment(line[i : i+end])
+			state.inBlockComment = false
+			i += end + 2
+			continue
+		}
+
+		// 2. Active PowerShell <# ... #> block comment
+		if state.inPSBlockComment {
+			end := strings.Index(line[i:], "#>")
+			if end == -1 {
+				recordComment(line[i:])
+				return *foundAll, *foundRules
+			}
+			recordComment(line[i : i+end])
+			state.inPSBlockComment = false
+			i += end + 2
+			continue
+		}
+
+		// 3. Active triple-quoted string ("""...""" or '''...''')
+		if state.tripleQuote != "" {
+			allowEsc := tripleQuoteAllowsBackslashEscape(state.tripleQuote, styles)
+			closed := false
+			for i < len(line) {
+				if allowEsc && line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(line[i:], state.tripleQuote) {
+					state.tripleQuote = ""
+					i += 3
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return *foundAll, *foundRules
+			}
+			continue
+		}
+
+		// 4. Active multiline backtick string (`...`)
+		if state.inBacktick {
+			closed := false
+			for i < len(line) {
+				if styles.backtickEscape && line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == '`' {
+					state.inBacktick = false
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return *foundAll, *foundRules
+			}
+			continue
+		}
+
+		// 5. Active Rust raw string (r#"..."#)
+		if state.inRustRaw {
+			closed := false
+			for i < len(line) {
+				if line[i] == '"' && hasRepeatedChar(line, i+1, '#', state.rustRawHashes) {
+					i += 1 + state.rustRawHashes
+					state.inRustRaw = false
+					state.rustRawHashes = 0
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return *foundAll, *foundRules
+			}
+			continue
+		}
+
+		// 6. Active C# verbatim string (@"...")
+		if state.inCSharpVerbatim {
+			closed := false
+			for i < len(line) {
+				if line[i] == '"' {
+					if i+1 < len(line) && line[i+1] == '"' {
+						i += 2
+						continue
+					}
+					state.inCSharpVerbatim = false
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return *foundAll, *foundRules
+			}
+			continue
+		}
+
+		// 7. Active C++ raw string (R"delim(...)delim")
+		if state.inCppRaw {
+			closer := ")" + state.cppRawDelim + "\""
+			end := strings.Index(line[i:], closer)
+			if end == -1 {
+				return *foundAll, *foundRules
+			}
+			i += end + len(closer)
+			state.inCppRaw = false
+			state.cppRawDelim = ""
+			continue
+		}
+
+		// 8. Unquoted code / config mode
+		ch := line[i]
+
+		if styles.hash && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			recordComment(line[i+1:])
+			break
+		}
+
+		if styles.slashSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			if i == 0 || line[i-1] != ':' {
+				recordComment(line[i+2:])
+				break
+			}
+		}
+
+		if styles.blockC && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			state.inBlockComment = true
+			i += 2
+			continue
+		}
+
+		if styles.blockPS && ch == '<' && i+1 < len(line) && line[i+1] == '#' {
+			state.inPSBlockComment = true
+			i += 2
+			continue
+		}
+
+		if styles.html && ch == '<' && strings.HasPrefix(line[i:], "<!--") {
+			end := strings.Index(line[i+4:], "-->")
+			if end != -1 {
+				recordComment(line[i+4 : i+4+end])
+				i += 4 + end + 3
+				continue
+			}
+			recordComment(line[i+4:])
+			break
+		}
+
+		if styles.sqlDash && ch == '-' && i+2 < len(line) && line[i+1] == '-' && (line[i+2] == ' ' || line[i+2] == '\t') {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				recordComment(line[i+2:])
+				break
+			}
+		}
+
+		if styles.psHereString && ch == '@' && i+2 == len(line) && (line[i+1] == '"' || line[i+1] == '\'') {
+			state.psHereQuote = line[i+1]
+			i += 2
+			continue
+		}
+
+		if styles.csharpVerbatim {
+			if openEnd, ok := matchCSharpVerbatimStart(line, i); ok {
+				state.inCSharpVerbatim = true
+				i = openEnd
+				continue
+			}
+		}
+
+		if styles.rustSyntax {
+			if hashes, openEnd, ok := matchRustRawStringStart(line, i); ok {
+				state.inRustRaw = true
+				state.rustRawHashes = hashes
+				i = openEnd
+				continue
+			}
+		}
+
+		if styles.cppSyntax {
+			if delim, openEnd, ok := matchCppRawStringStart(line, i); ok {
+				state.inCppRaw = true
+				state.cppRawDelim = delim
+				i = openEnd
+				continue
+			}
+		}
+
+		if styles.tripleQuotes && (strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`)) {
+			state.tripleQuote = line[i : i+3]
+			i += 3
+			continue
+		}
+
+		if styles.backtickQuote && ch == '`' {
+			if styles.multilineBT {
+				state.inBacktick = true
+				i++
+				continue
+			}
+			i++
+			for i < len(line) {
+				if styles.backtickEscape && line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == '`' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		if ch == '"' {
+			i++
+			escChar := byte('\\')
+			if styles.doubleQuotePS {
+				escChar = '`'
+			}
+			for i < len(line) {
+				if line[i] == escChar {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		if ch == '\'' {
+			if styles.rustSyntax {
+				i = skipRustCharOrLifetime(line, i)
+				continue
+			}
+			if styles.cppSyntax && isCppDigitSeparator(line, i) {
+				i++
+				continue
+			}
+			i++
+			for i < len(line) {
+				if !styles.singleQuoteNoEscape && line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		i++
+	}
+	return *foundAll, *foundRules
+}
+
+func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[string]bool) {
+	if !styles.hash && !styles.slashSlash && !styles.blockC && !styles.blockPS && !styles.html && !styles.sqlDash {
+		return false, nil
+	}
+	var st multilineLexerState
+	return scanLineIgnoreWithState(line, styles, &st)
+}
+
+func matchIgnoreCommentBody(body string) (bool, map[string]bool) {
+	trimmed := strings.TrimSpace(body)
+	m := ignoreDirectivePattern.FindStringSubmatch(trimmed)
+	if len(m) == 0 {
+		return false, nil
+	}
+	if m[1] == "" {
+		return true, nil
+	}
+	rules := make(map[string]bool)
+	for _, part := range strings.Split(m[1], ",") {
+		id := strings.ToUpper(strings.TrimSpace(part))
+		if id != "" {
+			rules[id] = true
+		}
+	}
+	if len(rules) == 0 {
+		return false, nil
+	}
+	return false, rules
+}
