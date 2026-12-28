@@ -7,27 +7,32 @@ import (
 )
 
 type commentStyles struct {
-	hash                bool
-	slashSlash          bool
-	blockC              bool
-	blockPS             bool // PowerShell <# ... #>
-	html                bool
-	sqlDash             bool
-	backtickQuote       bool // `...` string/template/command literal
-	backtickEscape      bool // \` escape inside `...`
-	doubleQuotePS       bool // PowerShell "..." uses ` escape instead of \
-	singleQuoteNoEscape bool // '...' has no \ escape (POSIX sh, TOML, PowerShell, SQL)
-	yamlBlocks          bool
-	yamlQuotes          bool
-	tripleQuotes        bool // """...""" and '''...'''
-	tripleNoEscape      bool // """...""" has no \ escape (Kotlin, Scala, C#)
-	tomlTriple          bool // """...""" allows \, '''...''' has no \ escape
-	multilineBT         bool // `...` spans multiple lines (Go, JS/TS)
-	heredoc             bool
-	rustSyntax          bool // Rust lifetimes 'a vs 'c' char literals, r#"..."# raw strings
-	csharpVerbatim      bool // C# @"..." / $@"..." / @$"..." verbatim strings
-	cppSyntax           bool // C/C++ digit separators 1'000 and R"delim(...)delim" raw strings
-	psHereString        bool // PowerShell @"...\n"@ and @'...\n'@ here-strings
+	hash                   bool
+	slashSlash             bool
+	blockC                 bool
+	blockPS                bool // PowerShell <# ... #>
+	html                   bool
+	sqlDash                bool
+	backtickQuote          bool // `...` string/template/command literal
+	backtickEscape         bool // \` escape inside `...`
+	doubleQuotePS          bool // PowerShell "..." uses ` escape instead of \
+	singleQuoteNoEscape    bool // '...' has no \ escape (POSIX sh, TOML, PowerShell, SQL)
+	ansiCSingleQuote       bool // Bash/Shell/Envrc $'...' ANSI-C quoting allowing \' and \\
+	jsTemplate             bool // JS/TS `${...}` template interpolation with bounded nesting stack
+	multilineDoubleQuote   bool // "..." spans unescaped newlines (Rust, Bash/sh/zsh/envrc, PHP, PowerShell)
+	multilineSingleQuote   bool // '...' spans unescaped newlines (Bash/sh/zsh/envrc, PHP, PowerShell)
+	backslashLineContQuote bool // "..." and '...' continue across lines via trailing \ (Python, JS/TS, C/C++)
+	yamlBlocks             bool
+	yamlQuotes             bool
+	tripleQuotes           bool // """...""" and '''...'''
+	tripleNoEscape         bool // """...""" has no \ escape (Kotlin, Scala, C#)
+	tomlTriple             bool // """...""" allows \, '''...''' has no \ escape
+	multilineBT            bool // `...` spans multiple lines (Go, JS/TS)
+	heredoc                bool
+	rustSyntax             bool // Rust lifetimes 'a vs 'c' char literals, r#"..."# raw strings
+	csharpVerbatim         bool // C# @"..." / $@"..." / @$"..." verbatim strings
+	cppSyntax              bool // C/C++ digit separators 1'000 and R"delim(...)delim" raw strings
+	psHereString           bool // PowerShell @"...\n"@ and @'...\n'@ here-strings
 }
 
 func isDockerfileName(base, ext string) bool {
@@ -39,6 +44,30 @@ func isDockerfileName(base, ext string) bool {
 	return false
 }
 
+func isEnvrcFileName(base string) bool {
+	return base == ".envrc" || (strings.HasPrefix(base, ".envrc.") && len(base) > len(".envrc."))
+}
+
+func isDotEnvFamilyFileName(base string) bool {
+	if base == ".env" {
+		return true
+	}
+	if strings.HasPrefix(base, ".env.") && len(base) > len(".env.") {
+		return true
+	}
+	if strings.HasSuffix(base, ".env") && len(base) > len(".env") {
+		return true
+	}
+	if idx := strings.Index(base, ".env."); idx > 0 && idx+len(".env.") < len(base) && !strings.HasSuffix(base, ".") {
+		return true
+	}
+	return false
+}
+
+func isEnvOrEnvrcFileName(base string) bool {
+	return isDotEnvFamilyFileName(base) || isEnvrcFileName(base)
+}
+
 func commentStylesForPath(displayPath string) commentStyles {
 	base := strings.ToLower(filepath.Base(displayPath))
 	ext := strings.ToLower(filepath.Ext(base))
@@ -48,11 +77,19 @@ func commentStylesForPath(displayPath string) commentStyles {
 	if isDockerfileName(base, ext) {
 		return commentStyles{hash: true, heredoc: true, backtickQuote: true}
 	}
-	if base == ".envrc" {
-		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true, backtickQuote: true}
+	if isEnvrcFileName(base) {
+		return commentStyles{
+			hash:                 true,
+			heredoc:              true,
+			singleQuoteNoEscape:  true,
+			ansiCSingleQuote:     true,
+			backtickQuote:        true,
+			multilineDoubleQuote: true,
+			multilineSingleQuote: true,
+		}
 	}
-	// Makefile, .env, .env.local, app.env, prod.env: '#' comments only.
-	if base == "makefile" || strings.HasPrefix(base, ".env") || ext == ".env" {
+	// Makefile, .env, .env.local, app.env, app.env.production, .envguardignore: '#' comments only.
+	if base == "makefile" || strings.HasPrefix(base, ".env") || isDotEnvFamilyFileName(base) {
 		return commentStyles{hash: true}
 	}
 
@@ -62,14 +99,24 @@ func commentStylesForPath(displayPath string) commentStyles {
 	case ".yml", ".yaml":
 		return commentStyles{hash: true, yamlBlocks: true, yamlQuotes: true}
 	case ".sh", ".bash", ".zsh":
-		return commentStyles{hash: true, heredoc: true, singleQuoteNoEscape: true, backtickQuote: true}
+		return commentStyles{
+			hash:                 true,
+			heredoc:              true,
+			singleQuoteNoEscape:  true,
+			ansiCSingleQuote:     true,
+			backtickQuote:        true,
+			multilineDoubleQuote: true,
+			multilineSingleQuote: true,
+		}
 	case ".ps1":
 		return commentStyles{
-			hash:                true,
-			blockPS:             true,
-			doubleQuotePS:       true,
-			singleQuoteNoEscape: true,
-			psHereString:        true,
+			hash:                 true,
+			blockPS:              true,
+			doubleQuotePS:        true,
+			singleQuoteNoEscape:  true,
+			psHereString:         true,
+			multilineDoubleQuote: true,
+			multilineSingleQuote: true,
 		}
 	case ".rb", ".ini", ".cfg", ".conf", ".pl", ".r", ".mk", ".properties":
 		return commentStyles{hash: true}
@@ -78,22 +125,30 @@ func commentStylesForPath(displayPath string) commentStyles {
 		// "// envguard:ignore" cannot silently drop findings from text files.
 		return commentStyles{hash: true}
 	case ".py":
-		return commentStyles{hash: true, tripleQuotes: true}
+		return commentStyles{hash: true, tripleQuotes: true, backslashLineContQuote: true}
 	case ".toml":
 		return commentStyles{hash: true, singleQuoteNoEscape: true, tripleQuotes: true, tomlTriple: true}
 	case ".go":
 		return commentStyles{slashSlash: true, blockC: true, backtickQuote: true, multilineBT: true}
 	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
-		return commentStyles{slashSlash: true, blockC: true, backtickQuote: true, backtickEscape: true, multilineBT: true}
+		return commentStyles{
+			slashSlash:             true,
+			blockC:                 true,
+			backtickQuote:          true,
+			backtickEscape:         true,
+			multilineBT:            true,
+			jsTemplate:             true,
+			backslashLineContQuote: true,
+		}
 	case ".java":
 		// Java 15+ text blocks use """ ... """.
 		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
 	case ".rs":
-		return commentStyles{slashSlash: true, blockC: true, rustSyntax: true}
+		return commentStyles{slashSlash: true, blockC: true, rustSyntax: true, multilineDoubleQuote: true}
 	case ".cs":
 		return commentStyles{slashSlash: true, blockC: true, csharpVerbatim: true, tripleQuotes: true, tripleNoEscape: true}
 	case ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx":
-		return commentStyles{slashSlash: true, blockC: true, cppSyntax: true}
+		return commentStyles{slashSlash: true, blockC: true, cppSyntax: true, backslashLineContQuote: true}
 	case ".zig", ".proto", ".jsonc":
 		return commentStyles{slashSlash: true, blockC: true}
 	case ".kt", ".kts", ".scala":
@@ -101,7 +156,14 @@ func commentStylesForPath(displayPath string) commentStyles {
 	case ".groovy", ".swift", ".dart":
 		return commentStyles{slashSlash: true, blockC: true, tripleQuotes: true}
 	case ".php":
-		return commentStyles{hash: true, slashSlash: true, blockC: true, backtickQuote: true}
+		return commentStyles{
+			hash:                 true,
+			slashSlash:           true,
+			blockC:               true,
+			backtickQuote:        true,
+			multilineDoubleQuote: true,
+			multilineSingleQuote: true,
+		}
 	case ".tf", ".tfvars", ".hcl":
 		return commentStyles{hash: true, slashSlash: true, blockC: true}
 	case ".css", ".scss", ".less":
@@ -116,6 +178,22 @@ func commentStylesForPath(displayPath string) commentStyles {
 	}
 }
 
+const maxTemplateNestingDepth = 32
+
+type activeQuoteKind uint8
+
+const (
+	quoteNone activeQuoteKind = iota
+	quoteDouble
+	quoteSingle
+	quoteANSICSingle
+)
+
+type jsTemplateFrame struct {
+	inExpr     bool
+	braceDepth int
+}
+
 type multilineLexerState struct {
 	inBlockComment   bool
 	inPSBlockComment bool
@@ -127,15 +205,25 @@ type multilineLexerState struct {
 	inCSharpVerbatim bool
 	inCppRaw         bool
 	cppRawDelim      string
+	activeQuote      activeQuoteKind
+	templateStack    []jsTemplateFrame
+	depthExceeded    bool
 }
 
 func (s *multilineLexerState) inStringAtLineStart() bool {
-	return s.psHereQuote != 0 ||
+	if s.psHereQuote != 0 ||
 		s.tripleQuote != "" ||
 		s.inBacktick ||
 		s.inRustRaw ||
 		s.inCSharpVerbatim ||
-		s.inCppRaw
+		s.inCppRaw ||
+		s.activeQuote != quoteNone {
+		return true
+	}
+	if len(s.templateStack) > 0 && !s.templateStack[len(s.templateStack)-1].inExpr {
+		return true
+	}
+	return false
 }
 
 func isASCIIIdentContinue(c byte) bool {
@@ -292,6 +380,11 @@ func scanLineIgnoreWithState(line string, styles commentStyles, state *multiline
 	var foundAll bool
 	var foundRules map[string]bool
 	recordComment := func(body string) bool {
+		if state.depthExceeded {
+			foundAll = false
+			foundRules = nil
+			return false
+		}
 		if foundAll || len(foundRules) > 0 {
 			return true
 		}
@@ -327,6 +420,13 @@ func scanLineIgnoreFromIndex(
 	foundRules *map[string]bool,
 	recordComment func(string) bool,
 ) (bool, map[string]bool) {
+	returnResult := func() (bool, map[string]bool) {
+		if state.depthExceeded {
+			return false, nil
+		}
+		return *foundAll, *foundRules
+	}
+
 	i := startIdx
 	for i < len(line) {
 		// 1. Active C-style /* ... */ block comment
@@ -334,7 +434,7 @@ func scanLineIgnoreFromIndex(
 			end := strings.Index(line[i:], "*/")
 			if end == -1 {
 				recordComment(line[i:])
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			recordComment(line[i : i+end])
 			state.inBlockComment = false
@@ -347,7 +447,7 @@ func scanLineIgnoreFromIndex(
 			end := strings.Index(line[i:], "#>")
 			if end == -1 {
 				recordComment(line[i:])
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			recordComment(line[i : i+end])
 			state.inPSBlockComment = false
@@ -373,12 +473,100 @@ func scanLineIgnoreFromIndex(
 				i++
 			}
 			if !closed {
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			continue
 		}
 
-		// 4. Active multiline backtick string (`...`)
+		// 4. Active standard double/single/ANSI-C string ("...", '...', $'...')
+		if state.activeQuote != quoteNone {
+			closeChar := byte('"')
+			allowEsc := true
+			escChar := byte('\\')
+			switch state.activeQuote {
+			case quoteDouble:
+				if styles.doubleQuotePS {
+					escChar = '`'
+				}
+			case quoteSingle:
+				closeChar = '\''
+				allowEsc = !styles.singleQuoteNoEscape
+			case quoteANSICSingle:
+				closeChar = '\''
+				allowEsc = true
+			}
+
+			closed := false
+			trailingEsc := false
+			for i < len(line) {
+				if allowEsc && line[i] == escChar {
+					if i+1 >= len(line) {
+						trailingEsc = true
+						i++
+						break
+					}
+					i += 2
+					continue
+				}
+				if line[i] == closeChar {
+					state.activeQuote = quoteNone
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				keepOpen := false
+				switch state.activeQuote {
+				case quoteDouble:
+					keepOpen = styles.multilineDoubleQuote || (styles.backslashLineContQuote && trailingEsc)
+				case quoteSingle, quoteANSICSingle:
+					keepOpen = styles.multilineSingleQuote || (styles.backslashLineContQuote && trailingEsc)
+				}
+				if !keepOpen {
+					state.activeQuote = quoteNone
+				}
+				return returnResult()
+			}
+			continue
+		}
+
+		// 5. Active JS/TS template literal text (`...` outside ${...})
+		if len(state.templateStack) > 0 && !state.templateStack[len(state.templateStack)-1].inExpr {
+			transitioned := false
+			for i < len(line) {
+				if line[i] == '\\' {
+					if i+1 >= len(line) {
+						i++
+						break
+					}
+					i += 2
+					continue
+				}
+				if line[i] == '$' && i+1 < len(line) && line[i+1] == '{' {
+					top := &state.templateStack[len(state.templateStack)-1]
+					top.inExpr = true
+					top.braceDepth = 0
+					i += 2
+					transitioned = true
+					break
+				}
+				if line[i] == '`' {
+					state.templateStack = state.templateStack[:len(state.templateStack)-1]
+					i++
+					transitioned = true
+					break
+				}
+				i++
+			}
+			if !transitioned {
+				return returnResult()
+			}
+			continue
+		}
+
+		// 6. Active non-template multiline backtick string (e.g. Go `...`)
 		if state.inBacktick {
 			closed := false
 			for i < len(line) {
@@ -395,12 +583,12 @@ func scanLineIgnoreFromIndex(
 				i++
 			}
 			if !closed {
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			continue
 		}
 
-		// 5. Active Rust raw string (r#"..."#)
+		// 7. Active Rust raw string (r#"..."#)
 		if state.inRustRaw {
 			closed := false
 			for i < len(line) {
@@ -414,12 +602,12 @@ func scanLineIgnoreFromIndex(
 				i++
 			}
 			if !closed {
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			continue
 		}
 
-		// 6. Active C# verbatim string (@"...")
+		// 8. Active C# verbatim string (@"...")
 		if state.inCSharpVerbatim {
 			closed := false
 			for i < len(line) {
@@ -436,17 +624,17 @@ func scanLineIgnoreFromIndex(
 				i++
 			}
 			if !closed {
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			continue
 		}
 
-		// 7. Active C++ raw string (R"delim(...)delim")
+		// 9. Active C++ raw string (R"delim(...)delim")
 		if state.inCppRaw {
 			closer := ")" + state.cppRawDelim + "\""
 			end := strings.Index(line[i:], closer)
 			if end == -1 {
-				return *foundAll, *foundRules
+				return returnResult()
 			}
 			i += end + len(closer)
 			state.inCppRaw = false
@@ -454,8 +642,42 @@ func scanLineIgnoreFromIndex(
 			continue
 		}
 
-		// 8. Unquoted code / config mode
+		// 10. Unquoted code / config / JS ${...} expression mode
 		ch := line[i]
+
+		if len(state.templateStack) > 0 {
+			if ch == '{' {
+				top := &state.templateStack[len(state.templateStack)-1]
+				if top.braceDepth >= maxTemplateNestingDepth {
+					state.depthExceeded = true
+					*foundAll = false
+					*foundRules = nil
+				} else {
+					top.braceDepth++
+				}
+				i++
+				continue
+			}
+			if ch == '}' {
+				top := &state.templateStack[len(state.templateStack)-1]
+				if top.braceDepth > 0 {
+					top.braceDepth--
+				} else {
+					top.inExpr = false
+				}
+				i++
+				continue
+			}
+		}
+
+		if styles.ansiCSingleQuote && ch == '\\' {
+			if i+1 < len(line) {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
 
 		if styles.hash && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 			recordComment(line[i+1:])
@@ -537,7 +759,24 @@ func scanLineIgnoreFromIndex(
 			continue
 		}
 
+		if styles.ansiCSingleQuote && ch == '$' && i+1 < len(line) && line[i+1] == '\'' {
+			state.activeQuote = quoteANSICSingle
+			i += 2
+			continue
+		}
+
 		if styles.backtickQuote && ch == '`' {
+			if styles.jsTemplate {
+				if len(state.templateStack) >= maxTemplateNestingDepth {
+					state.depthExceeded = true
+					*foundAll = false
+					*foundRules = nil
+				} else {
+					state.templateStack = append(state.templateStack, jsTemplateFrame{inExpr: false, braceDepth: 0})
+				}
+				i++
+				continue
+			}
 			if styles.multilineBT {
 				state.inBacktick = true
 				i++
@@ -559,22 +798,8 @@ func scanLineIgnoreFromIndex(
 		}
 
 		if ch == '"' {
+			state.activeQuote = quoteDouble
 			i++
-			escChar := byte('\\')
-			if styles.doubleQuotePS {
-				escChar = '`'
-			}
-			for i < len(line) {
-				if line[i] == escChar {
-					i += 2
-					continue
-				}
-				if line[i] == '"' {
-					i++
-					break
-				}
-				i++
-			}
 			continue
 		}
 
@@ -587,24 +812,14 @@ func scanLineIgnoreFromIndex(
 				i++
 				continue
 			}
+			state.activeQuote = quoteSingle
 			i++
-			for i < len(line) {
-				if !styles.singleQuoteNoEscape && line[i] == '\\' {
-					i += 2
-					continue
-				}
-				if line[i] == '\'' {
-					i++
-					break
-				}
-				i++
-			}
 			continue
 		}
 
 		i++
 	}
-	return *foundAll, *foundRules
+	return returnResult()
 }
 
 func parseIgnoreDirectiveForLang(line string, styles commentStyles) (bool, map[string]bool) {

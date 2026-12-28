@@ -53,7 +53,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         cd "$ACTION_PATH"
-        go build -o "$RUNNER_TEMP/envguard" .
+        go build -trimpath -o "$RUNNER_TEMP/envguard" .
 
     - name: Run envguard scan
       shell: bash
