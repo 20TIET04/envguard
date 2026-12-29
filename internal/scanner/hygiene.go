@@ -66,17 +66,6 @@ var sensitiveServicePorts = map[int]bool{
 	27017: true, // MongoDB
 }
 
-func isRegularNonSymlink(p string) (bool, error) {
-	info, err := os.Lstat(p)
-	if err != nil {
-		return false, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return false, nil
-	}
-	return true, nil
-}
-
 var (
 	ignoredFilesNoIndex = gitutil.IgnoredFilesNoIndex
 	errBinaryEnvFile    = errors.New("binary env file")
@@ -127,7 +116,35 @@ func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) (
 	return checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, opts)
 }
 
+func buildEnvNotIgnoredFinding(rel string, isRepo, tracked, ignoredNoIndexKnown, ignoredNoIndex bool) Finding {
+	desc := fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel)
+	fixHint := fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel)
+	if isRepo && tracked {
+		switch {
+		case !ignoredNoIndexKnown:
+			desc = fmt.Sprintf("%s is tracked by Git (unable to verify .gitignore status)", rel)
+			fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and verify it is listed in .gitignore.", rel)
+		case ignoredNoIndex:
+			desc = fmt.Sprintf("%s is listed in .gitignore but is still tracked by Git", rel)
+			fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' (it is already matched by .gitignore).", rel)
+		default:
+			desc = fmt.Sprintf("%s is tracked by Git and not listed in .gitignore", rel)
+			fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and add '%s' to your .gitignore file.", rel, rel)
+		}
+	}
+	return Finding{
+		File:        ".gitignore",
+		Line:        0,
+		RuleID:      "HYGIENE-ENV-NOT-IGNORED",
+		Description: desc,
+		Match:       rel,
+		Severity:    SeverityHigh,
+		FixHint:     fixHint,
+	}
+}
+
 func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
+	sink := newWarnSink(opts.WarnWriter)
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
@@ -180,6 +197,7 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 	ignoredNoIndexMap := map[string]bool{}
 	ignoredNoIndexKnown := false
 	trackedMap := map[string]bool{}
+	var giCache *gitignoreCache
 	if isRepo {
 		var ignErr error
 		ignoredMap, ignErr = gitutil.IgnoredFiles(cleanRoot, envRelPaths)
@@ -206,6 +224,8 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 				ignoredNoIndexKnown = true
 			}
 		}
+	} else {
+		giCache = newGitignoreCache(rootFS, cleanRoot)
 	}
 
 	for _, rel := range envRelPaths {
@@ -219,58 +239,83 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 		if !ok {
 			continue
 		}
-		fullEnvPath := filepath.Join(cleanRoot, filepath.FromSlash(rel))
 
 		var ignored bool
 		if isRepo {
 			ignored = ignoredMap[rel]
 		} else {
-			ignored = isEnvIgnoredInHierarchy(cleanRoot, rel)
+			ignored = giCache.isIgnored(rel)
+		}
+
+		needDrift := strings.ToLower(path.Base(rel)) == ".env"
+		var exampleFile string
+		if needDrift {
+			var exErr error
+			exampleFile, exErr = findEnvExampleInRoot(rootFS, path.Dir(rel))
+			if exErr != nil {
+				errs = append(errs, exErr)
+				needDrift = false
+			} else if exampleFile == "" {
+				needDrift = false
+			}
 		}
 
 		if !ignored {
-			desc := fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel)
-			fixHint := fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel)
-			if isRepo && trackedMap[rel] {
-				switch {
-				case !ignoredNoIndexKnown:
-					desc = fmt.Sprintf("%s is tracked by Git (unable to verify .gitignore status)", rel)
-					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and verify it is listed in .gitignore.", rel)
-				case ignoredNoIndexMap[rel]:
-					desc = fmt.Sprintf("%s is listed in .gitignore but is still tracked by Git", rel)
-					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' (it is already matched by .gitignore).", rel)
-				default:
-					desc = fmt.Sprintf("%s is tracked by Git and not listed in .gitignore", rel)
-					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and add '%s' to your .gitignore file.", rel, rel)
-				}
-			}
-			findings = append(findings, Finding{
-				File:        ".gitignore",
-				Line:        0,
-				RuleID:      "HYGIENE-ENV-NOT-IGNORED",
-				Description: desc,
-				Match:       rel,
-				Severity:    SeverityHigh,
-				FixHint:     fixHint,
-			})
-			unsafeFindings, uErr := checkUnsafeEnvFlagsInRootWithOptions(rootFS, rel, opts)
-			findings = append(findings, unsafeFindings...)
-			if uErr != nil {
-				errs = append(errs, uErr)
-			}
+			findings = append(findings, buildEnvNotIgnoredFinding(rel, isRepo, trackedMap[rel], ignoredNoIndexKnown, ignoredNoIndexMap[rel]))
 		}
 
-		if strings.ToLower(path.Base(rel)) == ".env" {
-			relDir := path.Dir(rel)
-			dirFull := filepath.Dir(fullEnvPath)
-			driftFindings, driftErr := checkEnvExampleDrift(dirFull, relDir, fullEnvPath)
-			findings = append(findings, driftFindings...)
-			if driftErr != nil {
-				errs = append(errs, driftErr)
+		// Read the .env file at most once when needed for DEBUG check and/or drift check.
+		if !ignored || needDrift {
+			data, readErr := readRegularFileLimitedInRoot(rootFS, rel, maxFileSizeBytes)
+			if readErr != nil {
+				if errors.Is(readErr, errSymlinkFile) || errors.Is(readErr, errNotRegularFile) {
+					continue
+				}
+				if errors.Is(readErr, errFileTooLarge) {
+					sink.warnf("skipping %s for env hygiene check (exceeds %d byte limit)", rel, maxFileSizeBytes)
+					continue
+				}
+				errs = append(errs, fmt.Errorf("failed to read %s: %w", rel, readErr))
+				continue
+			}
+
+			text, skip := prepareTextContentForPathWithWarn(data, rel, sink)
+			if skip {
+				continue
+			}
+
+			if !ignored {
+				unsafeFindings, uErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), rel, opts)
+				findings = append(findings, unsafeFindings...)
+				if uErr != nil {
+					errs = append(errs, uErr)
+				}
+			}
+
+			if needDrift {
+				relDir := path.Dir(rel)
+				envKeys, envKeyErr := parseEnvKeysFromText(text)
+				if envKeyErr != nil {
+					errs = append(errs, fmt.Errorf("failed to parse %s for env drift check: %w", rel, envKeyErr))
+					continue
+				}
+				exampleRel := exampleFile
+				if relDir != "." && relDir != "" {
+					exampleRel = path.Join(relDir, exampleFile)
+				}
+				exampleKeys, exKeyErr := parseEnvKeysInRoot(rootFS, exampleRel, sink)
+				if exKeyErr != nil {
+					if !isSkippableEnvDriftErr(exKeyErr) {
+						errs = append(errs, fmt.Errorf("failed to parse %s for env drift check: %w", exampleRel, exKeyErr))
+					}
+					continue
+				}
+				findings = append(findings, buildEnvDriftFinding(relDir, exampleFile, envKeys, exampleKeys)...)
 			}
 		}
 	}
 
+	sortFindings(findings)
 	return findings, errors.Join(errs...)
 }
 
@@ -341,6 +386,10 @@ func CheckDockerComposeReader(r io.Reader, displayPath string) ([]Finding, error
 }
 
 func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts ScanOptions) ([]Finding, error) {
+	return checkDockerComposeReaderWithSink(r, displayPath, opts, newWarnSink(opts.WarnWriter))
+}
+
+func checkDockerComposeReaderWithSink(r io.Reader, displayPath string, opts ScanOptions, sink *warnSink) ([]Finding, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
@@ -459,7 +508,7 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 	}
 
 	if state.truncated || state.budget <= 0 {
-		warnf("YAML complexity limit exceeded in %s; falling back to line scanner", displayPath)
+		sink.warnf("YAML complexity limit exceeded in %s; falling back to line scanner", displayPath)
 		emit(Finding{
 			File:        displayPath,
 			Line:        1,
@@ -1646,50 +1695,36 @@ func checkDockerComposeLineFallback(lines []string, displayPath string, opts Sca
 	return findings
 }
 
-func checkEnvExampleDrift(dirFull, relDir, envPath string) ([]Finding, error) {
-	exampleNames := []string{".env.example", ".env.sample", ".env.template"}
-	exampleFile := ""
-	for _, name := range exampleNames {
-		candidate := filepath.Join(dirFull, name)
-		ok, err := isRegularNonSymlink(candidate)
+var envDriftExampleNames = []string{".env.example", ".env.sample", ".env.template"}
+
+func isSkippableEnvDriftErr(err error) bool {
+	return errors.Is(err, errFileTooLarge) ||
+		errors.Is(err, errSymlinkFile) ||
+		errors.Is(err, errNotRegularFile) ||
+		errors.Is(err, errBinaryEnvFile)
+}
+
+func findEnvExampleInRoot(rootFS *os.Root, relDir string) (string, error) {
+	for _, name := range envDriftExampleNames {
+		candidateRel := name
+		if relDir != "." && relDir != "" {
+			candidateRel = path.Join(relDir, name)
+		}
+		ok, err := isRegularNonSymlinkInRoot(rootFS, candidateRel)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, fmt.Errorf("failed to inspect %s: %w", candidate, err)
+			return "", fmt.Errorf("failed to inspect %s: %w", candidateRel, err)
 		}
 		if ok {
-			exampleFile = name
-			break
+			return name, nil
 		}
 	}
-	if exampleFile == "" {
-		return nil, nil
-	}
+	return "", nil
+}
 
-	isSkippableEnvErr := func(err error) bool {
-		return errors.Is(err, errFileTooLarge) ||
-			errors.Is(err, errSymlinkFile) ||
-			errors.Is(err, errNotRegularFile) ||
-			errors.Is(err, errBinaryEnvFile)
-	}
-
-	envKeys, err := parseEnvKeys(envPath)
-	if err != nil {
-		if isSkippableEnvErr(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to parse %s for env drift check: %w", envPath, err)
-	}
-	examplePath := filepath.Join(dirFull, exampleFile)
-	exampleKeys, err := parseEnvKeys(examplePath)
-	if err != nil {
-		if isSkippableEnvErr(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to parse %s for env drift check: %w", examplePath, err)
-	}
-
+func buildEnvDriftFinding(relDir, exampleFile string, envKeys, exampleKeys map[string]bool) []Finding {
 	var missing []string
 	for k := range envKeys {
 		if !exampleKeys[k] {
@@ -1697,7 +1732,7 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) ([]Finding, error) {
 		}
 	}
 	if len(missing) == 0 {
-		return nil, nil
+		return nil
 	}
 	sort.Strings(missing)
 
@@ -1718,23 +1753,11 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) ([]Finding, error) {
 			Severity:    SeverityMedium,
 			FixHint:     fmt.Sprintf("Document these variable names (without real values) in %s.", displayExample),
 		},
-	}, nil
+	}
 }
 
-func parseEnvKeys(p string) (map[string]bool, error) {
+func parseEnvKeysFromText(text []byte) (map[string]bool, error) {
 	keys := make(map[string]bool)
-	data, err := readRegularFileLimited(p, maxFileSizeBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			warnf("skipping %s for env drift check (exceeds %d byte limit)", p, maxFileSizeBytes)
-		}
-		return nil, err
-	}
-	text, skip := prepareTextContentForPath(data, p)
-	if skip {
-		return nil, fmt.Errorf("%w: %s", errBinaryEnvFile, p)
-	}
-
 	lines, err := readAllLines(bytes.NewReader(text))
 	if err != nil {
 		return nil, err
@@ -1748,7 +1771,142 @@ func parseEnvKeys(p string) (map[string]bool, error) {
 	return keys, nil
 }
 
-func isEnvIgnoredInHierarchy(root, relPath string) bool {
+func parseEnvKeysInRoot(rootFS *os.Root, relPath string, sink *warnSink) (map[string]bool, error) {
+	data, err := readRegularFileLimitedInRoot(rootFS, relPath, maxFileSizeBytes)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			sink.warnf("skipping %s for env drift check (exceeds %d byte limit)", relPath, maxFileSizeBytes)
+		}
+		return nil, err
+	}
+	text, skip := prepareTextContentForPathWithWarn(data, relPath, sink)
+	if skip {
+		return nil, fmt.Errorf("%w: %s", errBinaryEnvFile, relPath)
+	}
+	return parseEnvKeysFromText(text)
+}
+
+func parseEnvKeys(p string) (map[string]bool, error) {
+	sink := newWarnSink(nil)
+	data, err := readRegularFileLimited(p, maxFileSizeBytes)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			sink.warnf("skipping %s for env drift check (exceeds %d byte limit)", p, maxFileSizeBytes)
+		}
+		return nil, err
+	}
+	text, skip := prepareTextContentForPathWithWarn(data, p, sink)
+	if skip {
+		return nil, fmt.Errorf("%w: %s", errBinaryEnvFile, p)
+	}
+	return parseEnvKeysFromText(text)
+}
+
+type gitignoreRule struct {
+	pattern  string
+	anchored bool
+	dirOnly  bool
+	negated  bool
+}
+
+type gitignoreCache struct {
+	rootFS     *os.Root
+	cleanRoot  string
+	rulesByDir map[string][]gitignoreRule
+}
+
+func newGitignoreCache(rootFS *os.Root, cleanRoot string) *gitignoreCache {
+	return &gitignoreCache{
+		rootFS:     rootFS,
+		cleanRoot:  cleanRoot,
+		rulesByDir: make(map[string][]gitignoreRule),
+	}
+}
+
+func parseGitignoreRules(data []byte) []gitignoreRule {
+	var rules []gitignoreRule
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		negated := false
+		if strings.HasPrefix(trimmed, "!") {
+			negated = true
+			trimmed = trimmed[1:]
+			if trimmed == "" {
+				continue
+			}
+		}
+		trimmed = strings.TrimPrefix(trimmed, "./")
+		dirOnly := strings.HasSuffix(trimmed, "/")
+		trimmed = strings.TrimSuffix(trimmed, "/")
+		if trimmed == "" {
+			continue
+		}
+		anchored := strings.HasPrefix(trimmed, "/")
+		pattern := strings.TrimPrefix(trimmed, "/")
+		if strings.HasPrefix(pattern, "**/") {
+			pattern = strings.TrimPrefix(pattern, "**/")
+			anchored = false
+		} else if strings.Contains(pattern, "/") {
+			anchored = true
+		}
+		rules = append(rules, gitignoreRule{
+			pattern:  pattern,
+			anchored: anchored,
+			dirOnly:  dirOnly,
+			negated:  negated,
+		})
+	}
+	return rules
+}
+
+func (c *gitignoreCache) rulesForDir(dir string) []gitignoreRule {
+	key := dir
+	if key == "" {
+		key = "."
+	}
+	if rules, ok := c.rulesByDir[key]; ok {
+		return rules
+	}
+
+	var data []byte
+	var err error
+	if c.rootFS != nil {
+		gitignoreRel := ".gitignore"
+		if key != "." {
+			gitignoreRel = path.Join(key, ".gitignore")
+		}
+		data, err = readRegularFileLimitedInRoot(c.rootFS, gitignoreRel, maxFileSizeBytes)
+	} else {
+		gitignorePath := filepath.Join(c.cleanRoot, ".gitignore")
+		if key != "." {
+			gitignorePath = filepath.Join(c.cleanRoot, filepath.FromSlash(key), ".gitignore")
+		}
+		data, err = readRegularFileLimited(gitignorePath, maxFileSizeBytes)
+	}
+
+	if err != nil {
+		c.rulesByDir[key] = nil
+		return nil
+	}
+	rules := parseGitignoreRules(data)
+	c.rulesByDir[key] = rules
+	return rules
+}
+
+func evalGitignoreRules(rules []gitignoreRule, subRel string) (matched bool, ignored bool) {
+	for _, r := range rules {
+		if matchGitignorePattern(r.pattern, r.anchored, r.dirOnly, subRel) {
+			matched = true
+			ignored = !r.negated
+		}
+	}
+	return matched, ignored
+}
+
+func (c *gitignoreCache) isIgnored(relPath string) bool {
 	// Collect directories from root down to path.Dir(relPath) so deeper
 	// .gitignore files override shallower ones just like Git.
 	var dirs []string
@@ -1766,13 +1924,15 @@ func isEnvIgnoredInHierarchy(root, relPath string) bool {
 
 	ignored := false
 	for _, dir := range dirs {
-		gitignorePath := filepath.Join(root, ".gitignore")
 		subRel := relPath
 		if dir != "." && dir != "" {
-			gitignorePath = filepath.Join(root, filepath.FromSlash(dir), ".gitignore")
 			subRel = strings.TrimPrefix(relPath, dir+"/")
 		}
-		if matched, ign := isRelPathIgnoredInFile(gitignorePath, subRel); matched {
+		rules := c.rulesForDir(dir)
+		if len(rules) == 0 {
+			continue
+		}
+		if matched, ign := evalGitignoreRules(rules, subRel); matched {
 			ignored = ign
 		}
 	}
@@ -1873,47 +2033,6 @@ func matchGitignorePattern(pattern string, anchored, dirOnly bool, subRel string
 	return false
 }
 
-func isRelPathIgnoredInFile(gitignorePath, subRel string) (matched bool, ignored bool) {
-	data, err := readRegularFileLimited(gitignorePath, maxFileSizeBytes)
-	if err != nil {
-		return false, false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		negated := false
-		if strings.HasPrefix(trimmed, "!") {
-			negated = true
-			trimmed = trimmed[1:]
-			if trimmed == "" {
-				continue
-			}
-		}
-		trimmed = strings.TrimPrefix(trimmed, "./")
-		dirOnly := strings.HasSuffix(trimmed, "/")
-		trimmed = strings.TrimSuffix(trimmed, "/")
-		if trimmed == "" {
-			continue
-		}
-		anchored := strings.HasPrefix(trimmed, "/")
-		pattern := strings.TrimPrefix(trimmed, "/")
-		if strings.HasPrefix(pattern, "**/") {
-			pattern = strings.TrimPrefix(pattern, "**/")
-			anchored = false
-		} else if strings.Contains(pattern, "/") {
-			anchored = true
-		}
-
-		if matchGitignorePattern(pattern, anchored, dirOnly, subRel) {
-			matched = true
-			ignored = !negated
-		}
-	}
-	return matched, ignored
-}
-
 func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
 	line := strings.TrimSpace(rawLine)
 	if line == "" || strings.HasPrefix(line, "#") {
@@ -1968,38 +2087,20 @@ func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
 	return key, strings.TrimSpace(valPart), true
 }
 
-func checkUnsafeEnvFlagsInRootWithOptions(rootFS *os.Root, relPath string, opts ScanOptions) ([]Finding, error) {
-	data, err := readRegularFileLimitedInRoot(rootFS, relPath, maxFileSizeBytes)
-	if err != nil {
-		if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
-			return nil, nil
-		}
-		if errors.Is(err, errFileTooLarge) {
-			warnf("skipping %s for env hygiene check (exceeds %d byte limit)", relPath, maxFileSizeBytes)
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to read %s: %w", relPath, err)
-	}
-	text, skip := prepareTextContentForPath(data, relPath)
-	if skip {
-		return nil, nil
-	}
-	return checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
-}
-
 func checkUnsafeEnvFlagsWithOptions(envPath, displayPath string, opts ScanOptions) ([]Finding, error) {
+	sink := newWarnSink(opts.WarnWriter)
 	data, err := readRegularFileLimited(envPath, maxFileSizeBytes)
 	if err != nil {
 		if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
 			return nil, nil
 		}
 		if errors.Is(err, errFileTooLarge) {
-			warnf("skipping %s for env hygiene check (exceeds %d byte limit)", displayPath, maxFileSizeBytes)
+			sink.warnf("skipping %s for env hygiene check (exceeds %d byte limit)", displayPath, maxFileSizeBytes)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to read %s: %w", displayPath, err)
 	}
-	text, skip := prepareTextContentForPath(data, displayPath)
+	text, skip := prepareTextContentForPathWithWarn(data, displayPath, sink)
 	if skip {
 		return nil, nil
 	}

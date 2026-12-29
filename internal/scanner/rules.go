@@ -70,168 +70,172 @@ func hashSecret(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+var compiledDefaultRules = []Rule{
+	{
+		ID:          "AWS-ACCESS-KEY",
+		Description: "AWS Access Key ID detected",
+		Pattern:     regexp.MustCompile(`\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "AWS-SECRET-KEY",
+		Description: "AWS Secret Access Key detected",
+		Pattern:     regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key["']?\s*(?::=|:|=)\s*["']?([A-Za-z0-9/+=]{40})["']?`),
+		Severity:    SeverityCritical,
+		SecretGroup: 1,
+	},
+	{
+		ID:          "AZURE-STORAGE-KEY",
+		Description: "Azure Storage Account Key detected",
+		Pattern:     regexp.MustCompile(`AccountKey=([A-Za-z0-9+/]{86}==)`),
+		Severity:    SeverityCritical,
+		SecretGroup: 1,
+	},
+	{
+		ID:          "GITHUB-TOKEN",
+		Description: "GitHub Personal Access Token detected",
+		Pattern:     regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59})\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "GITLAB-TOKEN",
+		Description: "GitLab Personal Access Token detected",
+		Pattern:     regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "ANTHROPIC-API-KEY",
+		Description: "Anthropic (Claude) API Key detected",
+		Pattern:     regexp.MustCompile(`\bsk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "OPENAI-API-KEY",
+		Description: "OpenAI API Key detected",
+		Pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "GOOGLE-API-KEY",
+		Description: "Google / Firebase API Key detected",
+		Pattern:     regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}`),
+		Severity:    SeverityHigh,
+	},
+	{
+		ID:          "STRIPE-SECRET-KEY",
+		Description: "Stripe Live Secret Key detected",
+		Pattern:     regexp.MustCompile(`\b(?:sk|rk)_live_[0-9a-zA-Z]{24,}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "STRIPE-WEBHOOK-SECRET",
+		Description: "Stripe Webhook Signing Secret detected",
+		Pattern:     regexp.MustCompile(`\bwhsec_[A-Za-z0-9]{24,}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "TWILIO-API-KEY",
+		Description: "Twilio API Key SID detected",
+		Pattern:     regexp.MustCompile(`\bSK[0-9a-fA-F]{32}\b`),
+		Severity:    SeverityHigh,
+	},
+	{
+		ID:          "TELEGRAM-BOT-TOKEN",
+		Description: "Telegram Bot API Token detected",
+		Pattern:     regexp.MustCompile(`\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "SLACK-TOKEN",
+		Description: "Slack API Token detected",
+		Pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "SLACK-WEBHOOK",
+		Description: "Slack Incoming Webhook URL detected",
+		Pattern:     regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`),
+		Severity:    SeverityHigh,
+	},
+	{
+		ID:          "DISCORD-WEBHOOK",
+		Description: "Discord Webhook URL detected",
+		Pattern:     regexp.MustCompile(`https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,}`),
+		Severity:    SeverityHigh,
+	},
+	{
+		ID:          "NPM-TOKEN",
+		Description: "npm Access Token detected",
+		Pattern:     regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "PYPI-TOKEN",
+		Description: "PyPI API Token detected",
+		Pattern:     regexp.MustCompile(`\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "HUGGINGFACE-TOKEN",
+		Description: "Hugging Face Access Token detected",
+		Pattern:     regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "SENDGRID-API-KEY",
+		Description: "SendGrid API Key detected",
+		Pattern:     regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "DIGITALOCEAN-TOKEN",
+		Description: "DigitalOcean Access Token detected",
+		Pattern:     regexp.MustCompile(`\bdo[por]_v1_[a-f0-9]{64}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "POSTMAN-API-KEY",
+		Description: "Postman API Key detected",
+		Pattern:     regexp.MustCompile(`\bPMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "SHOPIFY-TOKEN",
+		Description: "Shopify Access Token detected",
+		Pattern:     regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "JWT-TOKEN",
+		Description: "Hardcoded JSON Web Token (JWT) detected",
+		Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+		Severity:    SeverityHigh,
+	},
+	{
+		ID:          "AUTH-HEADER-SECRET",
+		Description: "Hardcoded Authorization header credential detected",
+		Pattern:     regexp.MustCompile(`(?i)\bAuthorization["']?\s*(?::=|:|=)\s*["']?((?:Bearer\s+[A-Za-z0-9._~+/=-]{20,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}))`),
+		Severity:    SeverityHigh,
+		SecretGroup: 1,
+	},
+	{
+		ID:          "DATABASE-URL-SECRET",
+		Description: "Database connection string with embedded credentials detected",
+		Pattern:     regexp.MustCompile(`(?i)(postgres|postgresql|mysql|mariadb|mongodb(\+srv)?|rediss?|amqp|amqps)://[^:\s"',;/]*:[^@\s"',;]+@[^\s"',;)}\]]+`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "PRIVATE-KEY",
+		Description: "Private Key block detected",
+		Pattern:     regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`),
+		Severity:    SeverityCritical,
+	},
+}
+
 func DefaultRules() []Rule {
-	return []Rule{
-		{
-			ID:          "AWS-ACCESS-KEY",
-			Description: "AWS Access Key ID detected",
-			Pattern:     regexp.MustCompile(`\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "AWS-SECRET-KEY",
-			Description: "AWS Secret Access Key detected",
-			Pattern:     regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key["']?\s*(?::=|:|=)\s*["']?([A-Za-z0-9/+=]{40})["']?`),
-			Severity:    SeverityCritical,
-			SecretGroup: 1,
-		},
-		{
-			ID:          "AZURE-STORAGE-KEY",
-			Description: "Azure Storage Account Key detected",
-			Pattern:     regexp.MustCompile(`AccountKey=([A-Za-z0-9+/]{86}==)`),
-			Severity:    SeverityCritical,
-			SecretGroup: 1,
-		},
-		{
-			ID:          "GITHUB-TOKEN",
-			Description: "GitHub Personal Access Token detected",
-			Pattern:     regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59})\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "GITLAB-TOKEN",
-			Description: "GitLab Personal Access Token detected",
-			Pattern:     regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "ANTHROPIC-API-KEY",
-			Description: "Anthropic (Claude) API Key detected",
-			Pattern:     regexp.MustCompile(`\bsk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "OPENAI-API-KEY",
-			Description: "OpenAI API Key detected",
-			Pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "GOOGLE-API-KEY",
-			Description: "Google / Firebase API Key detected",
-			Pattern:     regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}`),
-			Severity:    SeverityHigh,
-		},
-		{
-			ID:          "STRIPE-SECRET-KEY",
-			Description: "Stripe Live Secret Key detected",
-			Pattern:     regexp.MustCompile(`\b(?:sk|rk)_live_[0-9a-zA-Z]{24,}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "STRIPE-WEBHOOK-SECRET",
-			Description: "Stripe Webhook Signing Secret detected",
-			Pattern:     regexp.MustCompile(`\bwhsec_[A-Za-z0-9]{24,}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "TWILIO-API-KEY",
-			Description: "Twilio API Key SID detected",
-			Pattern:     regexp.MustCompile(`\bSK[0-9a-fA-F]{32}\b`),
-			Severity:    SeverityHigh,
-		},
-		{
-			ID:          "TELEGRAM-BOT-TOKEN",
-			Description: "Telegram Bot API Token detected",
-			Pattern:     regexp.MustCompile(`\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "SLACK-TOKEN",
-			Description: "Slack API Token detected",
-			Pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{20,}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "SLACK-WEBHOOK",
-			Description: "Slack Incoming Webhook URL detected",
-			Pattern:     regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`),
-			Severity:    SeverityHigh,
-		},
-		{
-			ID:          "DISCORD-WEBHOOK",
-			Description: "Discord Webhook URL detected",
-			Pattern:     regexp.MustCompile(`https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,}`),
-			Severity:    SeverityHigh,
-		},
-		{
-			ID:          "NPM-TOKEN",
-			Description: "npm Access Token detected",
-			Pattern:     regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "PYPI-TOKEN",
-			Description: "PyPI API Token detected",
-			Pattern:     regexp.MustCompile(`\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "HUGGINGFACE-TOKEN",
-			Description: "Hugging Face Access Token detected",
-			Pattern:     regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "SENDGRID-API-KEY",
-			Description: "SendGrid API Key detected",
-			Pattern:     regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "DIGITALOCEAN-TOKEN",
-			Description: "DigitalOcean Access Token detected",
-			Pattern:     regexp.MustCompile(`\bdo[por]_v1_[a-f0-9]{64}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "POSTMAN-API-KEY",
-			Description: "Postman API Key detected",
-			Pattern:     regexp.MustCompile(`\bPMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "SHOPIFY-TOKEN",
-			Description: "Shopify Access Token detected",
-			Pattern:     regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "JWT-TOKEN",
-			Description: "Hardcoded JSON Web Token (JWT) detected",
-			Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
-			Severity:    SeverityHigh,
-		},
-		{
-			ID:          "AUTH-HEADER-SECRET",
-			Description: "Hardcoded Authorization header credential detected",
-			Pattern:     regexp.MustCompile(`(?i)\bAuthorization["']?\s*(?::=|:|=)\s*["']?((?:Bearer\s+[A-Za-z0-9._~+/=-]{20,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}))`),
-			Severity:    SeverityHigh,
-			SecretGroup: 1,
-		},
-		{
-			ID:          "DATABASE-URL-SECRET",
-			Description: "Database connection string with embedded credentials detected",
-			Pattern:     regexp.MustCompile(`(?i)(postgres|postgresql|mysql|mariadb|mongodb(\+srv)?|rediss?|amqp|amqps)://[^:\s"',;/]*:[^@\s"',;]+@[^\s"',;)}\]]+`),
-			Severity:    SeverityCritical,
-		},
-		{
-			ID:          "PRIVATE-KEY",
-			Description: "Private Key block detected",
-			Pattern:     regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`),
-			Severity:    SeverityCritical,
-		},
-	}
+	out := make([]Rule, len(compiledDefaultRules))
+	copy(out, compiledDefaultRules)
+	return out
 }
 
 var (

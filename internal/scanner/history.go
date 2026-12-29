@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sync"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
@@ -12,6 +13,16 @@ import (
 type HistoryOptions struct {
 	MaxCommits int
 	NoIgnore   bool
+	// WarnWriter receives non-fatal scan warnings. When nil, falls back to
+	// the deprecated package-level WarningWriter (default os.Stderr).
+	WarnWriter io.Writer
+	// Workers controls bounded scanning concurrency (same rules as ScanOptions.Workers).
+	Workers int
+}
+
+type historyBlobJob struct {
+	content []byte
+	paths   []gitutil.HistoryPath
 }
 
 // ScanHistory scans unique file blobs across Git commit history.
@@ -21,6 +32,12 @@ func ScanHistory(dir string, maxCommits int) ([]Finding, error) {
 }
 
 func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) {
+	workers, err := resolveWorkerCount(opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	sink := newWarnSink(opts.WarnWriter)
+
 	if _, err := rejectSymlinkTarget(dir, false); err != nil {
 		return nil, err
 	}
@@ -47,7 +64,7 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
 		var mErr error
-		matcher, mErr = LoadIgnoreMatcher(repoRoot)
+		matcher, mErr = loadIgnoreMatcherWithWarn(repoRoot, sink)
 		if mErr != nil {
 			scanErrs = append(scanErrs, mErr)
 			matcher = &IgnoreMatcher{}
@@ -85,53 +102,105 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 		shas = append(shas, b.BlobSHA)
 	}
 
-	batchErr := gitutil.ReadBlobsBatch(repoRoot, shas, func(sha string, size int64, r io.Reader) error {
-		paths := activePathsBySHA[sha]
-		if size == 0 || len(paths) == 0 {
-			return nil
-		}
+	if len(shas) > 0 {
+		var mu sync.Mutex
+		scanOpts := ScanOptions{NoIgnore: opts.NoIgnore, WarnWriter: opts.WarnWriter}
 
-		if size > maxFileSizeBytes {
-			sample := make([]byte, 4096)
-			n, err := io.ReadFull(r, sample)
-			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("failed to inspect history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
-			}
-			for _, hp := range paths {
-				if shouldSkipOversizedBinary(hp.Path, sample[:n]) {
-					continue
+		processBlob := func(j historyBlobJob) {
+			var localFindings []Finding
+			var localErrs []error
+			for _, hp := range j.paths {
+				pathFindings, _, _, fErr := scanFileContentInternal(j.content, hp.Path, rules, scanOpts, IsSensitiveEnvFile(hp.Path), sink, false)
+				if fErr != nil {
+					localErrs = append(localErrs, fErr)
 				}
-				warnf("skipping history file %s@%s (%d bytes exceeds %d byte limit)", hp.Path, shortCommit(hp.Commit), size, maxFileSizeBytes)
-				f := oversizedFileFinding(hp.Path, size)
-				f.Commit = hp.Commit
-				findings = append(findings, f)
+				for i := range pathFindings {
+					pathFindings[i].Commit = hp.Commit
+				}
+				localFindings = append(localFindings, pathFindings...)
+			}
+			if len(localFindings) > 0 || len(localErrs) > 0 {
+				mu.Lock()
+				findings = append(findings, localFindings...)
+				scanErrs = append(scanErrs, localErrs...)
+				mu.Unlock()
+			}
+		}
+
+		usePool := workers > 1 && len(shas) > 1
+		var jobCh chan historyBlobJob
+		var wg sync.WaitGroup
+		if usePool {
+			poolSize := workers
+			if len(shas) < poolSize {
+				poolSize = len(shas)
+			}
+			jobCh = make(chan historyBlobJob)
+			wg.Add(poolSize)
+			for i := 0; i < poolSize; i++ {
+				go func() {
+					defer wg.Done()
+					for j := range jobCh {
+						processBlob(j)
+					}
+				}()
+			}
+		}
+
+		batchErr := gitutil.ReadBlobsBatch(repoRoot, shas, func(sha string, size int64, r io.Reader) error {
+			paths := activePathsBySHA[sha]
+			if size == 0 || len(paths) == 0 {
+				return nil
+			}
+
+			if size > maxFileSizeBytes {
+				sample := make([]byte, 4096)
+				n, readErr := io.ReadFull(r, sample)
+				if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					return fmt.Errorf("failed to inspect history blob %s (%s): %w", paths[0].Path, paths[0].Commit, readErr)
+				}
+				var oversizedFindings []Finding
+				for _, hp := range paths {
+					if shouldSkipOversizedBinary(hp.Path, sample[:n]) {
+						continue
+					}
+					sink.warnf("skipping history file %s@%s (%d bytes exceeds %d byte limit)", hp.Path, shortCommit(hp.Commit), size, maxFileSizeBytes)
+					f := oversizedFileFinding(hp.Path, size)
+					f.Commit = hp.Commit
+					oversizedFindings = append(oversizedFindings, f)
+				}
+				if len(oversizedFindings) > 0 {
+					mu.Lock()
+					findings = append(findings, oversizedFindings...)
+					mu.Unlock()
+				}
+				return nil
+			}
+
+			content := make([]byte, size)
+			if _, readErr := io.ReadFull(r, content); readErr != nil {
+				return fmt.Errorf("failed to read history blob %s (%s): %w", paths[0].Path, paths[0].Commit, readErr)
+			}
+
+			job := historyBlobJob{content: content, paths: paths}
+			if usePool {
+				jobCh <- job
+			} else {
+				processBlob(job)
 			}
 			return nil
-		}
+		})
 
-		content, err := io.ReadAll(r)
-		if err != nil {
-			return fmt.Errorf("failed to read history blob %s (%s): %w", paths[0].Path, paths[0].Commit, err)
+		if usePool {
+			close(jobCh)
+			wg.Wait()
 		}
-
-		scanOpts := ScanOptions{NoIgnore: opts.NoIgnore}
-		var blobErrs []error
-		for _, hp := range paths {
-			pathFindings, fErr := scanFileContentWithRules(content, hp.Path, rules, scanOpts, IsSensitiveEnvFile(hp.Path))
-			if fErr != nil {
-				blobErrs = append(blobErrs, fErr)
-			}
-			for i := range pathFindings {
-				pathFindings[i].Commit = hp.Commit
-			}
-			findings = append(findings, pathFindings...)
+		if batchErr != nil {
+			scanErrs = append(scanErrs, batchErr)
 		}
-		return errors.Join(blobErrs...)
-	})
-	if batchErr != nil {
-		scanErrs = append(scanErrs, batchErr)
 	}
 
+	sortFindings(findings)
 	return findings, errors.Join(scanErrs...)
 }
 

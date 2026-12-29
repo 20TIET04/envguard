@@ -73,14 +73,17 @@ var scanCmd = &cobra.Command{
 			findings, err = scanner.ScanHistoryWithOptions(target, scanner.HistoryOptions{
 				MaxCommits: maxCommits,
 				NoIgnore:   noIgnore,
+				WarnWriter: cmd.ErrOrStderr(),
 			})
 		case stagedOnly:
 			findings, err = scanner.ScanStagedWithOptions(target, scanner.ScanOptions{
-				NoIgnore: noIgnore,
+				NoIgnore:   noIgnore,
+				WarnWriter: cmd.ErrOrStderr(),
 			})
 		default:
 			findings, err = scanner.ScanDirWithOptions(target, scanner.ScanOptions{
-				NoIgnore: noIgnore,
+				NoIgnore:   noIgnore,
+				WarnWriter: cmd.ErrOrStderr(),
 			})
 		}
 		if err != nil {
