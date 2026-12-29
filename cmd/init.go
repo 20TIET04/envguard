@@ -46,6 +46,9 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 }
 
 func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errOut io.Writer) error {
+	if err := scanner.ValidateDotGit(repoDir); err != nil {
+		return err
+	}
 	if !gitutil.IsGitRepo(repoDir) {
 		return fmt.Errorf("current directory is not a git repository (run 'git init' first)")
 	}
@@ -54,10 +57,39 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	if err != nil {
 		return err
 	}
+	if err := scanner.ValidateDotGit(repoRoot); err != nil {
+		return err
+	}
+
+	localHooks, hasLocal := gitutil.LocalHooksPath(repoDir)
+	globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir)
+	effHooks, hasEff := gitutil.EffectiveHooksPath(repoDir)
+	if (hasLocal && strings.TrimSpace(localHooks) == "") ||
+		(isGlobal && strings.TrimSpace(globalHooks) == "") ||
+		(hasEff && strings.TrimSpace(effHooks) == "") {
+		return fmt.Errorf("refusing to install hook: core.hooksPath is configured to an empty path (unset it with 'git config --unset core.hooksPath' or configure a valid hooks directory)")
+	}
 
 	commonDir, err := gitutil.CommonDir(repoDir)
 	if err != nil {
 		return err
+	}
+
+	trustedCommonDir := ""
+	if isHooksDirContained(commonDir, repoRoot, "") {
+		trustedCommonDir = commonDir
+	} else {
+		wtCommonDir, isWT, wtErr := scanner.VerifiedWorktreeCommonDir(repoRoot)
+		if wtErr != nil {
+			return wtErr
+		}
+		if isWT {
+			if cInfo, cErr := os.Stat(commonDir); cErr == nil {
+				if wtInfo, wErr := os.Stat(wtCommonDir); wErr == nil && os.SameFile(cInfo, wtInfo) {
+					trustedCommonDir = wtCommonDir
+				}
+			}
+		}
 	}
 
 	rawHooksDir, err := gitutil.HooksDir(repoDir)
@@ -76,9 +108,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
-	localHooks, hasLocal := gitutil.LocalHooksPath(repoDir)
-	globalHooks, isGlobal := gitutil.GlobalHooksPath(repoDir)
-	contained := isHooksDirContained(absHooksDir, repoRoot, commonDir)
+	contained := isHooksDirContained(absHooksDir, repoRoot, trustedCommonDir)
 	localTilde := hasLocal && strings.HasPrefix(strings.TrimSpace(localHooks), "~")
 
 	if !contained || localTilde {
@@ -91,9 +121,9 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 				localEscapes = true
 			} else if localIsRelative {
 				resolvedLocal := filepath.Join(repoRoot, cleanLocal)
-				localEscapes = !isHooksDirContained(resolvedLocal, repoRoot, commonDir)
+				localEscapes = !isHooksDirContained(resolvedLocal, repoRoot, trustedCommonDir)
 			} else {
-				localEscapes = !isHooksDirContained(cleanLocal, repoRoot, commonDir)
+				localEscapes = !isHooksDirContained(cleanLocal, repoRoot, trustedCommonDir)
 			}
 		}
 
@@ -116,9 +146,9 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 
 		default:
 			if !opts.allowGlobal {
-				return fmt.Errorf("refusing to install hook into external core.hooksPath %q pointing outside repository root; pass --allow-global to override", absHooksDir)
+				return fmt.Errorf("refusing to install hook into external hooks directory %q outside repository root (unverified external gitdir or core.hooksPath); pass --allow-global to override", absHooksDir)
 			}
-			fmt.Fprintf(errOut, "warning: external core.hooksPath %q points outside repository root\n", sanitize.TerminalText(absHooksDir))
+			fmt.Fprintf(errOut, "warning: external hooks directory %q points outside repository root\n", sanitize.TerminalText(absHooksDir))
 		}
 	} else if isGlobal {
 		if !opts.allowGlobal {
