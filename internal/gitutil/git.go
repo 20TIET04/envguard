@@ -328,26 +328,48 @@ func StagedFileContent(repoRoot, relPath string) ([]byte, error) {
 // IndexFileContent reads relPath from the Git index (stage 0) if present.
 // Returns (nil, false, nil) when the file is not tracked or staged in the index.
 func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
-	spec := ":0:" + filepath.ToSlash(relPath)
-	check := gitCommand(repoRoot, "cat-file", "-e", spec)
-	check.Stderr = newStderrBuffer()
-	if err := check.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("failed to check index entry %s: %w", relPath, err)
+	target := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	lsCmd := gitCommand(repoRoot, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", target)
+	var lsOut bytes.Buffer
+	lsStderr := newStderrBuffer()
+	lsCmd.Stdout = &lsOut
+	lsCmd.Stderr = lsStderr
+	if err := lsCmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("failed to inspect index entry %s: %w (%s)", relPath, err, strings.TrimSpace(lsStderr.String()))
 	}
+
+	hasStageZero := false
+	for _, entry := range bytes.Split(lsOut.Bytes(), []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		meta, entryPath, ok := bytes.Cut(entry, []byte{'\t'})
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(string(meta))
+		if len(fields) < 3 {
+			continue
+		}
+		if fields[2] == "0" && string(entryPath) == target {
+			hasStageZero = true
+			break
+		}
+	}
+	if !hasStageZero {
+		return nil, false, nil
+	}
+
 	size, err := StagedFileSize(repoRoot, relPath)
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	if size > maxIndexFileSizeBytes {
 		return nil, true, fmt.Errorf("staged index file %s (%d bytes) exceeds %d byte limit", relPath, size, maxIndexFileSizeBytes)
 	}
 	data, err := StagedFileContent(repoRoot, relPath)
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	return data, true, nil
 }

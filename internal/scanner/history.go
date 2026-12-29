@@ -41,17 +41,22 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 		return nil, err
 	}
 
+	var findings []Finding
+	var scanErrs []error
+
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
-		matcher = LoadIgnoreMatcher(repoRoot)
+		var mErr error
+		matcher, mErr = LoadIgnoreMatcher(repoRoot)
+		if mErr != nil {
+			scanErrs = append(scanErrs, mErr)
+			matcher = &IgnoreMatcher{}
+		}
 	}
 	rules := DefaultRules()
 
 	activePathsBySHA := make(map[string][]gitutil.HistoryPath, len(blobs))
 	shas := make([]string, 0, len(blobs))
-
-	var findings []Finding
-	var scanErrs []error
 
 	for _, b := range blobs {
 		var active []gitutil.HistoryPath

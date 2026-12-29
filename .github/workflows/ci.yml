@@ -22,6 +22,15 @@ jobs:
         with:
           go-version: '1.26.x'
 
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Vet code
         run: go vet ./...
 

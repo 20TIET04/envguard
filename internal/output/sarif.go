@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/20TIET04/envguard/internal/sanitize"
 	"github.com/20TIET04/envguard/internal/scanner"
 )
 
@@ -80,7 +81,7 @@ func severityToSARIFLevel(s scanner.Severity) string {
 }
 
 func encodeSARIFURI(p string) string {
-	slash := filepath.ToSlash(p)
+	slash := sanitize.TerminalText(filepath.ToSlash(p))
 	parts := strings.Split(slash, "/")
 	for i, part := range parts {
 		parts[i] = url.PathEscape(part)
@@ -98,24 +99,29 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 	results := make([]sarifResult, 0, len(findings))
 
 	for _, f := range findings {
-		if !seenRules[f.RuleID] {
-			seenRules[f.RuleID] = true
+		// Compute fingerprint from the original unsanitized finding to keep
+		// partialFingerprints identical across releases.
+		fp := scanner.FindingFingerprint(f)
+		sf := sanitizeFindingForDisplay(f)
+
+		if !seenRules[sf.RuleID] {
+			seenRules[sf.RuleID] = true
 			rule := sarifRule{
-				ID:               f.RuleID,
-				ShortDescription: sarifMessage{Text: f.Description},
+				ID:               sf.RuleID,
+				ShortDescription: sarifMessage{Text: sf.Description},
 			}
-			if f.FixHint != "" {
-				rule.Help = &sarifMessage{Text: f.FixHint}
+			if sf.FixHint != "" {
+				rule.Help = &sarifMessage{Text: sf.FixHint}
 			}
 			rules = append(rules, rule)
 		}
 
-		msg := f.Description
-		if f.Match != "" {
-			msg = msg + " (match: " + f.Match + ")"
+		msg := sf.Description
+		if sf.Match != "" {
+			msg = msg + " (match: " + sf.Match + ")"
 		}
-		if f.Commit != "" {
-			short := f.Commit
+		if sf.Commit != "" {
+			short := sf.Commit
 			if len(short) > 8 {
 				short = short[:8]
 			}
@@ -127,17 +133,17 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 				URI: encodeSARIFURI(f.File),
 			},
 		}
-		if f.Line > 0 {
-			loc.Region = &sarifRegion{StartLine: f.Line}
+		if sf.Line > 0 {
+			loc.Region = &sarifRegion{StartLine: sf.Line}
 		}
 
 		results = append(results, sarifResult{
-			RuleID:    f.RuleID,
-			Level:     severityToSARIFLevel(f.Severity),
+			RuleID:    sf.RuleID,
+			Level:     severityToSARIFLevel(sf.Severity),
 			Message:   sarifMessage{Text: msg},
 			Locations: []sarifLocation{{PhysicalLocation: loc}},
 			PartialFingerprints: map[string]string{
-				"primaryLocationLineHash": scanner.FindingFingerprint(f),
+				"primaryLocationLineHash": fp,
 			},
 		})
 	}

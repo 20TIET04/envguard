@@ -45,6 +45,8 @@ $ envguard scan .
 
 ### From Source (Go 1.24+)
 
+`go.mod` sets `go 1.24` as the minimum Go module/syntax requirement; CI and release builds use Go `1.26.x`.
+
 ```bash
 go install github.com/20TIET04/envguard@latest
 ```
@@ -71,7 +73,7 @@ jobs:
       - name: Run envguard
         uses: 20TIET04/envguard@v1.6.7
         with:
-          mode: dir # or "history"
+          mode: dir # dir, history, or staged
           no-ignore: "true" # Recommended for strict CI enforcement (pair with baseline for legacy findings)
           sarif-file: envguard.sarif
 

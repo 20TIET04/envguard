@@ -169,35 +169,41 @@ func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts
 			}
 
 			if checkEnvFlags && IsSensitiveEnvFile(relPath) {
-				if envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts); envErr == nil {
-					for _, f := range envFindings {
-						k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
-						if !seen[k] {
-							seen[k] = true
-							findings = append(findings, f)
-						}
-					}
-				}
-			}
-			if IsDockerComposeFile(relPath) {
-				if dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts); dcErr == nil {
-					for _, f := range dcFindings {
-						k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
-						if !seen[k] {
-							seen[k] = true
-							findings = append(findings, f)
-						}
-					}
-				}
-			}
-			if fileFindingsNoNUL, fErr2 := scanReaderWithOptions(bytes.NewReader(textNoNUL), relPath, rules, opts); fErr2 == nil {
-				for _, f := range fileFindingsNoNUL {
+				envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts)
+				for _, f := range envFindings {
 					k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
 					if !seen[k] {
 						seen[k] = true
 						findings = append(findings, f)
 					}
 				}
+				if envErr != nil {
+					scanErrs = append(scanErrs, envErr)
+				}
+			}
+			if IsDockerComposeFile(relPath) {
+				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts)
+				for _, f := range dcFindings {
+					k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
+					if !seen[k] {
+						seen[k] = true
+						findings = append(findings, f)
+					}
+				}
+				if dcErr != nil {
+					scanErrs = append(scanErrs, dcErr)
+				}
+			}
+			fileFindingsNoNUL, fErr2 := scanReaderWithOptions(bytes.NewReader(textNoNUL), relPath, rules, opts)
+			for _, f := range fileFindingsNoNUL {
+				k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
+				if !seen[k] {
+					seen[k] = true
+					findings = append(findings, f)
+				}
+			}
+			if fErr2 != nil {
+				scanErrs = append(scanErrs, fErr2)
 			}
 		}
 	}
@@ -259,9 +265,17 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	}
 	defer rootFS.Close()
 
+	var findings []Finding
+	var scanErrs []error
+
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
-		matcher = LoadIgnoreMatcherInRoot(rootFS, cleanRoot)
+		var mErr error
+		matcher, mErr = LoadIgnoreMatcherInRoot(rootFS, cleanRoot)
+		if mErr != nil {
+			scanErrs = append(scanErrs, mErr)
+			matcher = &IgnoreMatcher{}
+		}
 	}
 	isRepo := gitutil.IsGitRepo(cleanRoot)
 	if isRepo {
@@ -271,8 +285,6 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			}
 		}
 	}
-	var findings []Finding
-	var scanErrs []error
 
 	hygieneFindings, hErr := checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, opts)
 	findings = append(findings, hygieneFindings...)

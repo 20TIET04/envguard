@@ -188,7 +188,10 @@ func TestBroadIgnorePatternDoesNotHideSensitiveEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m := LoadIgnoreMatcher(dir)
+	m, err := LoadIgnoreMatcher(dir)
+	if err != nil {
+		t.Fatalf("LoadIgnoreMatcher failed: %v", err)
+	}
 	if m.Match(".env") {
 		t.Error("broad patterns must not ignore .env")
 	}
