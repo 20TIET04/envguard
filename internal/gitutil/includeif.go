@@ -18,6 +18,59 @@ func canonicalizeExistingShortPath(p string) string {
 	return canonicalizeExistingPrefix(p, canonicalizeShortPath)
 }
 
+// canonicalizeIncludeIfPath normalizes a path for [includeIf "gitdir:..."]
+// matching against Git's canonical git_dir. On Windows it first expands 8.3
+// short path components via canonicalizeExistingShortPath; on all platforms it
+// then resolves symlinks on the deepest existing prefix (e.g. macOS /var ->
+// /private/var) and re-attaches any non-existent trailing segments.
+func canonicalizeIncludeIfPath(p string) string {
+	if p == "" {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		p = canonicalizeExistingShortPath(p)
+	}
+	return canonicalizeExistingSymlinks(p)
+}
+
+// canonicalizeExistingSymlinks resolves symlinks on the deepest existing
+// resolvable prefix of an absolute path p and re-attaches any trailing
+// segments (such as non-existent suffixes or broken symlinks). Empty paths,
+// relative paths, and unresolvable paths are returned unchanged/cleaned
+// without error.
+func canonicalizeExistingSymlinks(p string) string {
+	if p == "" || !filepath.IsAbs(p) {
+		return p
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		return resolved
+	}
+	cur := filepath.Clean(p)
+	var tail []string
+	if cur == p {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cur
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func canonicalizeExistingPrefix(p string, canon func(string) string) string {
 	if p == "" || canon == nil {
 		return p
@@ -120,7 +173,8 @@ func matchIncludeIfGitDir(cond, gitDir, configDir, homeDir string, isWindows boo
 	}
 
 	// Canonicalize the static (non-glob) prefix of pattern so Windows 8.3 short
-	// paths in [includeIf "gitdir:..."] match Git's canonical long git_dir path.
+	// paths and POSIX symlinked prefixes (e.g. macOS /var -> /private/var) in
+	// [includeIf "gitdir:..."] match Git's canonical git_dir path.
 	if idx := strings.IndexAny(pattern, "*?["); idx != 0 {
 		var staticPrefix, globSuffix string
 		if idx == -1 {
@@ -139,7 +193,11 @@ func matchIncludeIfGitDir(cond, gitDir, configDir, homeDir string, isWindows boo
 		}
 		if staticPrefix != "" {
 			staticPrefix = normalizeGitPathForMatch(staticPrefix, isWindows, canon)
-			pattern = staticPrefix + globSuffix
+			if strings.HasSuffix(staticPrefix, "/") && strings.HasPrefix(globSuffix, "/") {
+				pattern = staticPrefix + globSuffix[1:]
+			} else {
+				pattern = staticPrefix + globSuffix
+			}
 		}
 	} else if isWindows {
 		pattern = normalizeWindowsDriveUpper(pattern)
@@ -259,20 +317,22 @@ func resolveGitDir(dir string) string {
 	if absP, err := filepath.Abs(p); err == nil {
 		p = absP
 	}
-	return canonicalizeExistingShortPath(p)
+	return canonicalizeIncludeIfPath(p)
 }
 
 // resolveIncludeIfHooksPath inspects [includeIf "gitdir:..."] and
 // [includeIf "gitdir/i:..."] directives for the given git config scope
-// ("--worktree", "--local", "--global", "--system") using Windows-canonicalized
-// path matching so 8.3 short paths (RUNNER~1) and backslashes match Git's
-// canonical long git_dir path.
+// ("--worktree", "--local", "--global", "--system") using platform-canonicalized
+// path matching so Windows 8.3 short paths (RUNNER~1), backslashes, and POSIX
+// symlinked prefixes (e.g. macOS /var -> /private/var) match Git's canonical
+// git_dir path.
 func resolveIncludeIfHooksPath(dir, scope string) (string, bool) {
 	gitDir := resolveGitDir(dir)
 	if gitDir == "" {
 		return "", false
 	}
 	homeDir, _ := os.UserHomeDir()
+	homeDir = canonicalizeIncludeIfPath(homeDir)
 
 	cmd := gitCommand(dir, "config", scope, "--show-origin", "--null", "--get-regexp", `^includeif\..*\.path$`)
 	cmd.Stderr = newStderrBuffer()
@@ -311,11 +371,11 @@ func resolveIncludeIfHooksPath(dir, scope string) (string, bool) {
 				cfgPath = filepath.Join(dir, cfgPath)
 			}
 			if absCfg, aErr := filepath.Abs(cfgPath); aErr == nil {
-				configDir = canonicalizeExistingShortPath(filepath.Dir(absCfg))
+				configDir = canonicalizeIncludeIfPath(filepath.Dir(absCfg))
 			}
 		}
 
-		if !matchIncludeIfGitDir(cond, gitDir, configDir, homeDir, runtime.GOOS == "windows", canonicalizeExistingShortPath) {
+		if !matchIncludeIfGitDir(cond, gitDir, configDir, homeDir, runtime.GOOS == "windows", canonicalizeIncludeIfPath) {
 			continue
 		}
 
