@@ -70,7 +70,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # macos-26-intel is an officially supported, non-deprecated standard x64
+          # macOS runner (avoids arm64 macos-latest capacity queue times while
+          # preserving full go test -race coverage on macOS 26).
+          - os: macos-26-intel
             test_cmd: go test -race -count=1 -timeout=10m ./...
           # windows-latest runs without -race because Go's race detector requires
           # CGO_ENABLED=1 with a matching 64-bit MinGW/GCC toolchain, which is not

@@ -70,6 +70,7 @@ func TestV166EG05InitLocalAbsoluteAndTildeEscapingHooksPath(t *testing.T) {
 
 func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 	type workflowJob struct {
+		If          string            `yaml:"if"`
 		Permissions map[string]string `yaml:"permissions"`
 		Steps       []struct {
 			Name string            `yaml:"name"`
@@ -83,8 +84,8 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 		Jobs        map[string]workflowJob `yaml:"jobs"`
 	}
 
-	// 1. Verify release.yml enforces least-privilege permissions (top-level contents: read;
-	// build/test job must not hold contents: write).
+	// 1. Verify release.yml enforces least-privilege permissions (top-level contents: read only;
+	// non-publish jobs must not hold contents: write, id-token: write, or attestations: write).
 	relRaw, err := os.ReadFile(filepath.Join("..", ".github", "workflows", "release.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -93,15 +94,17 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 	if err := yaml.Unmarshal(relRaw, &relWf); err != nil {
 		t.Fatalf("invalid release.yml: %v", err)
 	}
-	if relWf.Permissions["contents"] != "read" {
-		t.Errorf("EG-10 reproduced: expected release.yml top-level permissions.contents=read, got %q", relWf.Permissions["contents"])
+	if relWf.Permissions["contents"] != "read" || len(relWf.Permissions) != 1 {
+		t.Errorf("EG-10 reproduced: expected release.yml top-level permissions to be strictly contents=read, got %v", relWf.Permissions)
 	}
 
 	foundReadOnlyBuildJob := false
+	foundReadOnlyDryRunJob := false
 	foundWritePublishJob := false
-	for _, job := range relWf.Jobs {
+	for jobName, job := range relWf.Jobs {
 		runsTests := false
 		publishesRelease := false
+		downloadsArtifact := false
 		for _, s := range job.Steps {
 			if strings.Contains(s.Run, "go test") || strings.Contains(s.Run, "staticcheck") {
 				runsTests = true
@@ -109,22 +112,43 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 			if strings.Contains(s.Run, "gh release create") {
 				publishesRelease = true
 			}
+			if strings.HasPrefix(s.Uses, "actions/download-artifact@") {
+				downloadsArtifact = true
+			}
 			if strings.HasPrefix(s.Uses, "actions/setup-go@") && s.With["go-version"] == "1.24.x" {
 				t.Errorf("EG-10 reproduced: release.yml still builds with EOL Go 1.24.x")
 			}
 		}
-		if runsTests && job.Permissions["contents"] != "write" {
+		if !publishesRelease {
+			for _, forbidden := range []string{"contents", "id-token", "attestations"} {
+				if job.Permissions[forbidden] == "write" {
+					t.Errorf("EG-10 reproduced: non-publish job %q in release.yml holds %s: write", jobName, forbidden)
+				}
+			}
+		}
+		if runsTests && job.Permissions["contents"] == "read" {
 			foundReadOnlyBuildJob = true
 		}
-		if runsTests && job.Permissions["contents"] == "write" {
-			t.Errorf("EG-10 reproduced: build/test job in release.yml holds contents: write")
+		if !publishesRelease && downloadsArtifact && job.Permissions["contents"] == "read" {
+			foundReadOnlyDryRunJob = true
 		}
-		if publishesRelease && job.Permissions["contents"] == "write" {
-			foundWritePublishJob = true
+		if publishesRelease {
+			if job.Permissions["contents"] == "write" &&
+				job.Permissions["id-token"] == "write" &&
+				job.Permissions["attestations"] == "write" &&
+				len(job.Permissions) == 3 {
+				foundWritePublishJob = true
+			} else {
+				t.Errorf("publish job %q permissions = %v, want strictly contents/id-token/attestations write", jobName, job.Permissions)
+			}
+			if !strings.Contains(job.If, "startsWith(github.ref, 'refs/tags/v')") {
+				t.Errorf("publish job %q must be guarded by startsWith(github.ref, 'refs/tags/v'), got %q", jobName, job.If)
+			}
 		}
 	}
-	if !foundReadOnlyBuildJob || !foundWritePublishJob {
-		t.Errorf("EG-10 reproduced: expected separated read-only build job (%v) and write publish job (%v)", foundReadOnlyBuildJob, foundWritePublishJob)
+	if !foundReadOnlyBuildJob || !foundReadOnlyDryRunJob || !foundWritePublishJob {
+		t.Errorf("EG-10 reproduced: expected separated read-only build (%v), read-only dry-run verify (%v), and write publish (%v) jobs",
+			foundReadOnlyBuildJob, foundReadOnlyDryRunJob, foundWritePublishJob)
 	}
 
 	// 2. Verify go.mod is bumped to go 1.24 (os.OpenRoot support) and CI includes govulncheck.

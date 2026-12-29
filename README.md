@@ -167,6 +167,40 @@ fixtures/.env
 - **Submodules & nested repos:** Git submodules and nested Git repositories are skipped during parent-repo scans and should be scanned independently. Inside a Git submodule (whose `.git` file points outside `repoRoot` without a mutual worktree backlink), read-only `scan`, `--staged`, and `--history` work normally, while `envguard init` requires `--allow-global`.
 - **Hook bypasses:** Local Git hooks can always be bypassed with `git commit --no-verify`, so running the `envguard` GitHub Action in CI is strongly recommended.
 
+## Verifying Release Artifacts
+
+> **Note:** Keyless Cosign signatures, SPDX SBOMs, and GitHub build provenance attestations apply starting from the **next release after `v1.7.0`** (earlier releases including `v1.7.0` include `checksums.txt` only).
+
+1. **Verify SHA-256 checksums** (covers all platform archives and the SPDX SBOM):
+
+   ```bash
+   sha256sum -c checksums.txt
+   ```
+
+2. **Verify the keyless Cosign signature on `checksums.txt`** (authenticates the release archives and SBOM transitively via SHA-256):
+
+   ```bash
+   cosign verify-blob \
+     --bundle checksums.txt.sigstore.json \
+     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+     --certificate-identity-regexp '^https://github\.com/20TIET04/envguard/\.github/workflows/release\.yml@refs/tags/v.*$' \
+     checksums.txt
+   ```
+
+3. **Verify GitHub build provenance attestations** (signed in-toto provenance via `actions/attest-build-provenance`, corresponding to **SLSA Build Level 2** on GitHub-hosted runners rather than isolated reusable-builder Level 3):
+
+   ```bash
+   gh attestation verify <file> --repo 20TIET04/envguard
+   ```
+
+   Replace `<file>` with any downloaded release archive (`*.tar.gz` / `*.zip`), the SBOM (`envguard_<tag>_sbom.spdx.json`), or `checksums.txt`.
+
+4. **Inspect the attached SPDX SBOM:**
+
+   ```bash
+   jq '{spdxVersion, name, packageCount: (.packages | length), packages: [.packages[] | {name, versionInfo}]}' envguard_<tag>_sbom.spdx.json
+   ```
+
 ## Security & Changelog
 
 - Report vulnerabilities privately following [SECURITY.md](SECURITY.md).
