@@ -47,15 +47,31 @@ func sanitizeTerminalText(s string) string {
 	return sanitize.TerminalText(s)
 }
 
+func sanitizeFindingForDisplay(f scanner.Finding) scanner.Finding {
+	cp := f
+	cp.File = sanitize.TerminalText(f.File)
+	cp.RuleID = sanitize.TerminalText(f.RuleID)
+	cp.Description = sanitize.TerminalText(f.Description)
+	cp.Match = sanitize.TerminalText(f.Match)
+	cp.FixHint = sanitize.TerminalText(f.FixHint)
+	cp.Commit = sanitize.TerminalText(f.Commit)
+	return cp
+}
+
 func PrintJSON(findings []scanner.Finding) error {
-	if findings == nil {
-		findings = []scanner.Finding{}
+	return WriteJSON(os.Stdout, findings)
+}
+
+func WriteJSON(w io.Writer, findings []scanner.Finding) error {
+	sanitized := make([]scanner.Finding, len(findings))
+	for i, f := range findings {
+		sanitized[i] = sanitizeFindingForDisplay(f)
 	}
 	report := jsonReport{
-		Total:    len(findings),
-		Findings: findings,
+		Total:    len(sanitized),
+		Findings: sanitized,
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(report)
 }

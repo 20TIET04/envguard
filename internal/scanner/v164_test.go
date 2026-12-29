@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -452,8 +453,8 @@ func TestV164Unified5MBLimitsAndBaselineLstat(t *testing.T) {
 	if !hasRule(findings, "SCAN-FILE-TOO-LARGE") {
 		t.Fatalf("expected SCAN-FILE-TOO-LARGE for oversized .env: %+v", findings)
 	}
-	if keys := parseEnvKeys(bigEnvPath); len(keys) != 0 {
-		t.Fatalf("expected parseEnvKeys to skip oversized .env, got %d keys", len(keys))
+	if keys, pErr := parseEnvKeys(bigEnvPath); len(keys) != 0 || !errors.Is(pErr, errFileTooLarge) {
+		t.Fatalf("expected parseEnvKeys to skip oversized .env with errFileTooLarge, got (%d keys, %v)", len(keys), pErr)
 	}
 
 	// LoadBaseline and WriteBaseline must reject symlinks and >5MB files.

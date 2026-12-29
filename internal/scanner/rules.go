@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type Severity string
@@ -349,7 +350,8 @@ func isLikelyCodeIdentifier(val string) bool {
 				break
 			}
 		}
-		if allConstChars && hasUpper && !hasLower && unicode.IsUpper(rune(val[0])) {
+		first, size := utf8.DecodeRuneInString(val)
+		if allConstChars && hasUpper && !hasLower && size > 0 && !(first == utf8.RuneError && size == 1) && unicode.IsUpper(first) {
 			return true
 		}
 	}
@@ -362,7 +364,8 @@ func isLikelyCodeIdentifier(val string) bool {
 			allWordParts := true
 			hasRandomPart := false
 			for _, p := range parts {
-				if len(p) == 0 || !unicode.IsLetter(rune(p[0])) {
+				first, size := utf8.DecodeRuneInString(p)
+				if size == 0 || (first == utf8.RuneError && size == 1) || !unicode.IsLetter(first) {
 					allWordParts = false
 					break
 				}

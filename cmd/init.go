@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
 	"github.com/20TIET04/envguard/internal/sanitize"
@@ -207,13 +209,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return fmt.Errorf("failed to inspect existing pre-commit hook: %w", statErr)
 	}
 
-	shebang := "#!/bin/sh"
-	if prefix := os.Getenv("PREFIX"); prefix != "" {
-		termuxSh := filepath.Join(prefix, "bin", "sh")
-		if _, err := os.Stat(termuxSh); err == nil {
-			shebang = "#!" + termuxSh
-		}
-	}
+	shebang := resolveHookShebang(os.Getenv("PREFIX"))
 
 	fallbackBin := resolveCurrentEnvguardBinary()
 	if opts.useCustomBin {
@@ -367,6 +363,43 @@ func isValidSingleQuotedShellArg(q string) bool {
 		}
 	}
 	return true
+}
+
+func isValidTermuxPrefix(prefix string) bool {
+	if prefix == "" || !utf8.ValidString(prefix) {
+		return false
+	}
+	if !filepath.IsAbs(prefix) {
+		return false
+	}
+	for _, r := range prefix {
+		if r == 0 || r == '\r' || r == '\n' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveHookShebang(prefix string) string {
+	const defaultShebang = "#!/bin/sh"
+	if !isValidTermuxPrefix(prefix) {
+		return defaultShebang
+	}
+	termuxSh := filepath.Join(filepath.Clean(prefix), "bin", "sh")
+	if !filepath.IsAbs(termuxSh) {
+		return defaultShebang
+	}
+	info, err := os.Lstat(termuxSh)
+	if err != nil {
+		return defaultShebang
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return defaultShebang
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
+		return defaultShebang
+	}
+	return "#!" + termuxSh
 }
 
 func validateFallbackBinary(p string) string {

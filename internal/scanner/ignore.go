@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -13,32 +14,39 @@ import (
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
 
+// maxIgnoreLineBytes bounds a single .envguardignore line to the same 5 MiB
+// limit enforced for the entire file, preventing bufio.Scanner's default 64 KiB
+// token cap from silently truncating subsequent ignore rules.
+const maxIgnoreLineBytes = maxFileSizeBytes
+
 type IgnoreMatcher struct {
 	patterns []string
 }
 
-func LoadIgnoreMatcher(root string) *IgnoreMatcher {
-	ignorePath := filepath.Join(root, ".envguardignore")
-	data, err := readRegularFileLimited(ignorePath, maxFileSizeBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
+func loadIgnoreData(data []byte, readErr error, ignorePath string) (*IgnoreMatcher, error) {
+	if readErr != nil {
+		if os.IsNotExist(readErr) || errors.Is(readErr, errSymlinkFile) {
+			return &IgnoreMatcher{}, nil
 		}
-		return &IgnoreMatcher{}
+		if errors.Is(readErr, errFileTooLarge) {
+			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
+			return &IgnoreMatcher{}, nil
+		}
+		return nil, fmt.Errorf("failed to load %s: %w", ignorePath, readErr)
 	}
 	return LoadIgnoreMatcherFromReader(bytes.NewReader(data))
 }
 
-func LoadIgnoreMatcherInRoot(rootFS *os.Root, displayRoot string) *IgnoreMatcher {
+func LoadIgnoreMatcher(root string) (*IgnoreMatcher, error) {
+	ignorePath := filepath.Join(root, ".envguardignore")
+	data, err := readRegularFileLimited(ignorePath, maxFileSizeBytes)
+	return loadIgnoreData(data, err, ignorePath)
+}
+
+func LoadIgnoreMatcherInRoot(rootFS *os.Root, displayRoot string) (*IgnoreMatcher, error) {
 	ignorePath := filepath.Join(displayRoot, ".envguardignore")
 	data, err := readRegularFileLimitedInRoot(rootFS, ".envguardignore", maxFileSizeBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
-		}
-		return &IgnoreMatcher{}
-	}
-	return LoadIgnoreMatcherFromReader(bytes.NewReader(data))
+	return loadIgnoreData(data, err, ignorePath)
 }
 
 func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {
@@ -49,12 +57,13 @@ func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {
 	if !exists {
 		return &IgnoreMatcher{}, nil
 	}
-	return LoadIgnoreMatcherFromReader(bytes.NewReader(data)), nil
+	return LoadIgnoreMatcherFromReader(bytes.NewReader(data))
 }
 
-func LoadIgnoreMatcherFromReader(r io.Reader) *IgnoreMatcher {
+func LoadIgnoreMatcherFromReader(r io.Reader) (*IgnoreMatcher, error) {
 	m := &IgnoreMatcher{}
 	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), maxIgnoreLineBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -63,7 +72,10 @@ func LoadIgnoreMatcherFromReader(r io.Reader) *IgnoreMatcher {
 		line = strings.TrimPrefix(filepath.ToSlash(line), "./")
 		m.patterns = append(m.patterns, line)
 	}
-	return m
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("failed to parse .envguardignore: %w", err)
+	}
+	return m, nil
 }
 
 func hasGlobMeta(p string) bool {

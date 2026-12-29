@@ -77,11 +77,21 @@ func isRegularNonSymlink(p string) (bool, error) {
 	return true, nil
 }
 
+var (
+	ignoredFilesNoIndex = gitutil.IgnoredFilesNoIndex
+	errBinaryEnvFile    = errors.New("binary env file")
+)
+
 func CheckConfigHygiene(root string) ([]Finding, error) {
 	if _, err := rejectSymlinkTarget(root, false); err != nil {
 		return nil, err
 	}
-	return checkConfigHygiene(root, LoadIgnoreMatcher(root), ScanOptions{})
+	matcher, mErr := LoadIgnoreMatcher(root)
+	if mErr != nil {
+		matcher = &IgnoreMatcher{}
+	}
+	findings, hErr := checkConfigHygiene(root, matcher, ScanOptions{})
+	return findings, errors.Join(mErr, hErr)
 }
 
 func checkConfigHygiene(root string, matcher *IgnoreMatcher, opts ScanOptions) ([]Finding, error) {
@@ -168,6 +178,7 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 
 	ignoredMap := map[string]bool{}
 	ignoredNoIndexMap := map[string]bool{}
+	ignoredNoIndexKnown := false
 	trackedMap := map[string]bool{}
 	if isRepo {
 		var ignErr error
@@ -188,15 +199,24 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 			} else {
 				trackedMap = tm
 			}
-			if nm, nErr := gitutil.IgnoredFilesNoIndex(cleanRoot, unignored); nErr == nil {
+			if nm, nErr := ignoredFilesNoIndex(cleanRoot, unignored); nErr != nil {
+				errs = append(errs, nErr)
+			} else {
 				ignoredNoIndexMap = nm
+				ignoredNoIndexKnown = true
 			}
 		}
 	}
 
 	for _, rel := range envRelPaths {
 		ok, lstatErr := isRegularNonSymlinkInRoot(rootFS, rel)
-		if lstatErr != nil || !ok {
+		if lstatErr != nil {
+			if !os.IsNotExist(lstatErr) {
+				errs = append(errs, fmt.Errorf("failed to stat %s: %w", rel, lstatErr))
+			}
+			continue
+		}
+		if !ok {
 			continue
 		}
 		fullEnvPath := filepath.Join(cleanRoot, filepath.FromSlash(rel))
@@ -212,10 +232,14 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 			desc := fmt.Sprintf("%s file exists in project but is not listed in .gitignore", rel)
 			fixHint := fmt.Sprintf("Add '%s' to your .gitignore file before committing.", rel)
 			if isRepo && trackedMap[rel] {
-				if ignoredNoIndexMap[rel] {
+				switch {
+				case !ignoredNoIndexKnown:
+					desc = fmt.Sprintf("%s is tracked by Git (unable to verify .gitignore status)", rel)
+					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and verify it is listed in .gitignore.", rel)
+				case ignoredNoIndexMap[rel]:
 					desc = fmt.Sprintf("%s is listed in .gitignore but is still tracked by Git", rel)
 					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' (it is already matched by .gitignore).", rel)
-				} else {
+				default:
 					desc = fmt.Sprintf("%s is tracked by Git and not listed in .gitignore", rel)
 					fixHint = fmt.Sprintf("Untrack it with 'git rm --cached %s' and add '%s' to your .gitignore file.", rel, rel)
 				}
@@ -239,7 +263,11 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 		if strings.ToLower(path.Base(rel)) == ".env" {
 			relDir := path.Dir(rel)
 			dirFull := filepath.Dir(fullEnvPath)
-			findings = append(findings, checkEnvExampleDrift(dirFull, relDir, fullEnvPath)...)
+			driftFindings, driftErr := checkEnvExampleDrift(dirFull, relDir, fullEnvPath)
+			findings = append(findings, driftFindings...)
+			if driftErr != nil {
+				errs = append(errs, driftErr)
+			}
 		}
 	}
 
@@ -1618,22 +1646,49 @@ func checkDockerComposeLineFallback(lines []string, displayPath string, opts Sca
 	return findings
 }
 
-func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
+func checkEnvExampleDrift(dirFull, relDir, envPath string) ([]Finding, error) {
 	exampleNames := []string{".env.example", ".env.sample", ".env.template"}
 	exampleFile := ""
 	for _, name := range exampleNames {
 		candidate := filepath.Join(dirFull, name)
-		if ok, err := isRegularNonSymlink(candidate); err == nil && ok {
+		ok, err := isRegularNonSymlink(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("failed to inspect %s: %w", candidate, err)
+		}
+		if ok {
 			exampleFile = name
 			break
 		}
 	}
 	if exampleFile == "" {
-		return nil
+		return nil, nil
 	}
 
-	envKeys := parseEnvKeys(envPath)
-	exampleKeys := parseEnvKeys(filepath.Join(dirFull, exampleFile))
+	isSkippableEnvErr := func(err error) bool {
+		return errors.Is(err, errFileTooLarge) ||
+			errors.Is(err, errSymlinkFile) ||
+			errors.Is(err, errNotRegularFile) ||
+			errors.Is(err, errBinaryEnvFile)
+	}
+
+	envKeys, err := parseEnvKeys(envPath)
+	if err != nil {
+		if isSkippableEnvErr(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to parse %s for env drift check: %w", envPath, err)
+	}
+	examplePath := filepath.Join(dirFull, exampleFile)
+	exampleKeys, err := parseEnvKeys(examplePath)
+	if err != nil {
+		if isSkippableEnvErr(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to parse %s for env drift check: %w", examplePath, err)
+	}
 
 	var missing []string
 	for k := range envKeys {
@@ -1642,7 +1697,7 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
 		}
 	}
 	if len(missing) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Strings(missing)
 
@@ -1663,26 +1718,26 @@ func checkEnvExampleDrift(dirFull, relDir, envPath string) []Finding {
 			Severity:    SeverityMedium,
 			FixHint:     fmt.Sprintf("Document these variable names (without real values) in %s.", displayExample),
 		},
-	}
+	}, nil
 }
 
-func parseEnvKeys(p string) map[string]bool {
+func parseEnvKeys(p string) (map[string]bool, error) {
 	keys := make(map[string]bool)
 	data, err := readRegularFileLimited(p, maxFileSizeBytes)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
 			warnf("skipping %s for env drift check (exceeds %d byte limit)", p, maxFileSizeBytes)
 		}
-		return keys
+		return nil, err
 	}
 	text, skip := prepareTextContentForPath(data, p)
 	if skip {
-		return keys
+		return nil, fmt.Errorf("%w: %s", errBinaryEnvFile, p)
 	}
 
 	lines, err := readAllLines(bytes.NewReader(text))
 	if err != nil {
-		return keys
+		return nil, err
 	}
 	for _, raw := range lines {
 		key, _, ok := parseEnvAssignment(raw)
@@ -1690,7 +1745,7 @@ func parseEnvKeys(p string) map[string]bool {
 			keys[key] = true
 		}
 	}
-	return keys
+	return keys, nil
 }
 
 func isEnvIgnoredInHierarchy(root, relPath string) bool {

@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   mode:
-    description: "Scan mode: dir or history (staged only scans files already staged in the Git index by a prior step)"
+    description: "Scan mode: dir, history, or staged"
     required: false
     default: "dir"
   fail-on:
