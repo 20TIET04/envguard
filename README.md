@@ -72,7 +72,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.6.7
+        uses: 20TIET04/envguard@v1.7.0
         with:
           mode: dir # dir, history, or staged
           no-ignore: "true" # Recommended for strict CI enforcement (pair with baseline for legacy findings)
@@ -92,7 +92,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.6.7
+    rev: v1.7.0
     hooks:
       - id: envguard
 ```

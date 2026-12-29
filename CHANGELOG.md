@@ -2,9 +2,9 @@
 
 All notable changes to `envguard` are documented in this file.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-29
 
-### Cross-Platform CI, Test Speed, Supply-Chain Hygiene & High-Signal Rules (`v1.7.0` Batch 3)
+### Cross-Platform CI, Test Speed, Supply-Chain Hygiene & High-Signal Rules
 - **Cross-Platform CI Matrix & Windows `govulncheck` (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
   - Added a `cross-platform-test` matrix job running `go test -race -count=1 ./...` on `macos-latest` and `go test -count=1 ./...` on `windows-latest` (without `-race` because Go's race detector requires `CGO_ENABLED=1` and a guaranteed 64-bit MinGW/GCC toolchain, while Windows release binaries build with `CGO_ENABLED=0`) alongside the existing `ubuntu-latest` job, reusing pinned action commit SHAs and Go `1.26.x`.
   - Added `govulncheck -mode=binary dist/envguard.exe` to the read-only `build` job in `.github/workflows/release.yml` (covering Windows-only indirect dependencies such as `github.com/inconshreveable/mousetrap`) while keeping `contents: write` confined to the `publish` job.
@@ -21,7 +21,7 @@ All notable changes to `envguard` are documented in this file.
 - **Documentation (`README.md`):**
   - Updated the rule count and provider list, added a concise performance/concurrency summary (batched `--staged`, single-pass `dir`, bounded deterministic worker pool), and documented that `envguard init` inside Git submodules requires `--allow-global` while read-only `scan`, `--staged`, and `--history` work normally.
 
-### Performance, Batching & Bounded Concurrency (`v1.7.0` Batch 2)
+### Performance, Batching & Bounded Concurrency
 - **Batched `git cat-file` for `--staged` (`internal/gitutil`, `internal/scanner`):**
   - Added `gitutil.StagedEntries` (`git diff --cached --raw --no-abbrev ... -z`) and deadlock-free `gitutil.CheckObjectsBatch` (`git cat-file --batch-check` with concurrent stdin writing, `limitedBuffer` stderr cap, and early-abort child termination on protocol/read errors).
   - Replaced per-file `StagedFileSize`/`StagedFileContent`/`StagedFileSample` subprocesses in `ScanStagedWithOptions` with a single `CheckObjectsBatch` metadata pass followed by a single `ReadBlobsBatch` (`git cat-file --batch`) stream, deduplicating shared staged blob SHAs and reading only a `4096`-byte sample for `>5 MiB` blobs without buffering full contents in Go memory.
@@ -35,7 +35,7 @@ All notable changes to `envguard` are documented in this file.
 - **Benchmarks (`internal/scanner/bench_test.go`):**
   - Added reproducible benchmarks for `ScanDirWithOptions`, `ScanStagedWithOptions` (100 and 500 staged files), and `scanFileContentWithRules` (minified line and NUL-padded secondary pass).
 
-### Security Fixes & Hardening (`v1.7.0` Batch 1)
+### Security Fixes & Hardening
 - **Source/Code/Markup `*.env.<code_ext>` Classification & Lexer Routing (`RT5-01`):**
   - Extracted dotenv/direnv filename classification policy (`isDotEnvFamilyFileName`, `isEnvrcFileName`, `isEnvOrEnvrcFileName`, `isNonEnvCodeExtension`) into `internal/scanner/env_paths.go`.
   - Excluded explicit source, code, and markup extensions (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts`, `.go`, `.py`, `.rs`, `.java`, `.cs`, `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.rb`, `.php`, `.swift`, `.dart`, `.kt`, `.kts`, `.scala`, `.groovy`, `.zig`, `.lua`, `.sql`, `.proto`, `.html`, `.htm`, `.xhtml`, `.css`, `.scss`, `.less`, `.vue`, `.svelte`, `.md`, `.markdown`) from sensitive `.env` filename hygiene rules (`HYGIENE-STAGED-ENV-FILE`, `HYGIENE-ENV-NOT-IGNORED`, `HYGIENE-HISTORY-ENV-FILE`) while keeping `.env`, `.envrc`, `.env.*` / `*.env.*` environment and backup suffixes (`.local`, `.production`, `.bak`, `.env.sh`, `prod.env.example.local`, `secrets.env.dist.prod`), secret content scanning, NUL-padded polyglot scanning, and `>5 MiB` (`SCAN-FILE-TOO-LARGE`) enforcement active across all files.

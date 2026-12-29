@@ -6,8 +6,8 @@ Only the latest minor release of `envguard` receives active security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| 1.6.x   | Yes       |
-| < 1.6.0 | No        |
+| 1.7.x   | Yes       |
+| < 1.7.0 | No        |
 
 ## Reporting a Vulnerability
 
