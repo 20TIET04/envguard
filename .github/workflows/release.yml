@@ -62,6 +62,7 @@ jobs:
           rm dist/envguard
 
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/envguard.exe .
+          "$(go env GOPATH)/bin/govulncheck" -mode=binary dist/envguard.exe
           (cd dist && zip -q "envguard_${VERSION}_windows_amd64.zip" envguard.exe)
           rm dist/envguard.exe
 

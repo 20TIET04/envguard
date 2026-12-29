@@ -1418,6 +1418,10 @@ func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts S
 					if isTemplateDatabaseURL(secret) {
 						continue
 					}
+				case "LINEAR-API-KEY", "PLANETSCALE-TOKEN", "SUPABASE-TOKEN", "GROQ-API-KEY", "DOPPLER-TOKEN", "GRAFANA-TOKEN":
+					if !isValidPrefixedProviderToken(secret) {
+						continue
+					}
 				}
 
 				hashInput := secret

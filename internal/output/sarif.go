@@ -80,8 +80,34 @@ func severityToSARIFLevel(s scanner.Severity) string {
 	}
 }
 
+func isWindowsDrivePrefix(s string) bool {
+	return len(s) >= 2 &&
+		((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
+		s[1] == ':' &&
+		(len(s) == 2 || s[2] == '/')
+}
+
 func encodeSARIFURI(p string) string {
-	slash := sanitize.TerminalText(filepath.ToSlash(p))
+	isUNC := strings.HasPrefix(p, `\\`) && len(p) > 2 && p[2] != '?'
+	norm := strings.ReplaceAll(filepath.ToSlash(p), `\`, "/")
+	slash := sanitize.TerminalText(norm)
+
+	if isUNC && strings.HasPrefix(slash, "//") {
+		parts := strings.Split(slash[2:], "/")
+		for i, part := range parts {
+			parts[i] = url.PathEscape(part)
+		}
+		return "file://" + strings.Join(parts, "/")
+	}
+
+	if isWindowsDrivePrefix(slash) {
+		parts := strings.Split(slash, "/")
+		for i := 1; i < len(parts); i++ {
+			parts[i] = url.PathEscape(parts[i])
+		}
+		return "file:///" + strings.Join(parts, "/")
+	}
+
 	parts := strings.Split(slash, "/")
 	for i, part := range parts {
 		parts[i] = url.PathEscape(part)

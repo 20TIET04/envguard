@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestInitRestoresExecutableBitOnManagedHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable mode bits are not enforced on Windows")
+	}
 	repo := initCmdTestRepo(t)
 	var out, errOut bytes.Buffer
 

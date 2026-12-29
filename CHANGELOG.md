@@ -4,6 +4,23 @@ All notable changes to `envguard` are documented in this file.
 
 ## [Unreleased]
 
+### Cross-Platform CI, Test Speed, Supply-Chain Hygiene & High-Signal Rules (`v1.7.0` Batch 3)
+- **Cross-Platform CI Matrix & Windows `govulncheck` (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
+  - Added a `cross-platform-test` matrix job running `go test -race -count=1 ./...` on `macos-latest` and `go test -count=1 ./...` on `windows-latest` (without `-race` because Go's race detector requires `CGO_ENABLED=1` and a guaranteed 64-bit MinGW/GCC toolchain, while Windows release binaries build with `CGO_ENABLED=0`) alongside the existing `ubuntu-latest` job, reusing pinned action commit SHAs and Go `1.26.x`.
+  - Added `govulncheck -mode=binary dist/envguard.exe` to the read-only `build` job in `.github/workflows/release.yml` (covering Windows-only indirect dependencies such as `github.com/inconshreveable/mousetrap`) while keeping `contents: write` confined to the `publish` job.
+- **Cross-Platform Path & Hook Handling (`internal/output/sarif.go`, `internal/scanner/fs_guard.go`, `cmd/init.go`):**
+  - Updated `encodeSARIFURI` to normalize Windows backslash separators prior to terminal-text sanitization (preserving Bidi/C1 escaping) and format Windows drive-letter (`C:\...`) and UNC (`\\server\share\...`) paths as valid RFC 8089 `file://` URIs without percent-encoding drive colons (`C%3A`), backed by focused unit tests (`internal/output/sarif_v170_batch3_test.go`).
+  - Fixed `RawPathPrefixes` in `internal/scanner/fs_guard.go` to preserve Windows drive-relative paths (`C:sub\file`) without inserting an extra root separator, guarded the POSIX `0111` executable-bit check on existing managed hooks in `cmd/init.go` with `runtime.GOOS != "windows"`, and added Windows-safe test guards for POSIX permission/NTFS-illegal-filename tests.
+- **Single-Build `TestMain` Binary Caching (`cmd/testmain_test.go`, `cmd/*_test.go`):**
+  - Refactored `buildEnvguardTestBinary` (plus manual build call sites in `cmd/v163_test.go` and `cmd/opencode_cleanup_test.go`) to compile the `envguard` CLI binary once per `cmd` package test run inside `TestMain` into a dedicated temp directory removed after `m.Run()` exits, cutting warm `go test -race -count=1 ./cmd` execution time roughly in half.
+- **Dependabot & Bounded Fuzzing CI (`.github/dependabot.yml`, `.github/workflows/ci.yml`):**
+  - Added weekly `.github/dependabot.yml` update schedules for `gomod` and `github-actions` (max 5 open PRs each).
+  - Added a parallel `fuzz` job in `.github/workflows/ci.yml` (`-fuzztime=5s` on PR/push; `-fuzztime=30s` on weekly `schedule` and `workflow_dispatch`) covering `FuzzDockerComposeReader`, `FuzzParseComposeShortPort`, `FuzzParseIgnoreDirectiveForLang`, and `FuzzTerminalText`.
+- **High-Signal Secret Provider Rules (`internal/scanner/rules.go`, `internal/scanner/scanner.go`):**
+  - Added 6 curated, non-overlapping, prefix-anchored `CRITICAL` rules (32 rules total): `LINEAR-API-KEY` (`lin_api_`), `PLANETSCALE-TOKEN` (`pscale_tkn_`/`pscale_oauth_`/`pscale_pw_`), `SUPABASE-TOKEN` (`sbp_`/`sb_secret_`), `GROQ-API-KEY` (`gsk_`), `DOPPLER-TOKEN` (`dp.{pt,st,sa,scim,audit}.`), and `GRAFANA-TOKEN` (`glsa_`/`glc_eyJ`), paired with placeholder/low-entropy validation (`isValidPrefixedProviderToken`) and comprehensive unit tests (`internal/scanner/v170_batch3_test.go`).
+- **Documentation (`README.md`):**
+  - Updated the rule count and provider list, added a concise performance/concurrency summary (batched `--staged`, single-pass `dir`, bounded deterministic worker pool), and documented that `envguard init` inside Git submodules requires `--allow-global` while read-only `scan`, `--staged`, and `--history` work normally.
+
 ### Performance, Batching & Bounded Concurrency (`v1.7.0` Batch 2)
 - **Batched `git cat-file` for `--staged` (`internal/gitutil`, `internal/scanner`):**
   - Added `gitutil.StagedEntries` (`git diff --cached --raw --no-abbrev ... -z`) and deadlock-free `gitutil.CheckObjectsBatch` (`git cat-file --batch-check` with concurrent stdin writing, `limitedBuffer` stderr cap, and early-abort child termination on protocol/read errors).

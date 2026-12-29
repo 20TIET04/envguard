@@ -151,11 +151,7 @@ func TestScanPartialReadErrorsEmitValidJSONAndSARIF(t *testing.T) {
 		t.Skip("skipping POSIX chmod permission test on Windows or root")
 	}
 
-	binPath := filepath.Join(t.TempDir(), "envguard-oc-test")
-	build := exec.Command("go", "build", "-o", binPath, "..")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build envguard binary: %v\n%s", err, string(out))
-	}
+	binPath := buildEnvguardTestBinary(t)
 
 	dir := t.TempDir()
 	aws := "AKIA" + "1234567890ABCDEF"

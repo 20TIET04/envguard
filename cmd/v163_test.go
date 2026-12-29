@@ -96,15 +96,7 @@ func TestInitRejectsSymlinkHookAndHooksDirEvenWithForce(t *testing.T) {
 }
 
 func TestCLIExitCodes(t *testing.T) {
-	binPath := filepath.Join(t.TempDir(), "envguard-test")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
-
-	build := exec.Command("go", "build", "-o", binPath, "..")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build envguard binary for exit-code test: %v\n%s", err, string(out))
-	}
+	binPath := buildEnvguardTestBinary(t)
 
 	runCLI := func(cwd string, args ...string) (int, string) {
 		t.Helper()

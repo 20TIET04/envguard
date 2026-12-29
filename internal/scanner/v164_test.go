@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -281,6 +282,9 @@ func TestV164N7FlowMappingServiceIgnore(t *testing.T) {
 }
 
 func TestV164N8StagedColonPrefixedFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows NTFS does not permit ':' in filenames")
+	}
 	repo := initScannerRepo(t)
 	aws := testAWSKey()
 
@@ -309,6 +313,9 @@ func TestV164N8StagedColonPrefixedFilename(t *testing.T) {
 }
 
 func TestV164HistoryTabPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows NTFS does not permit tab characters in filenames")
+	}
 	repo := initScannerRepo(t)
 	aws := testAWSKey()
 

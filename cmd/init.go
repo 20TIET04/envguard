@@ -182,7 +182,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		}
 
 		if !opts.force && isEnvguardHookInstalled(string(existing)) {
-			if info.Mode().Perm()&0111 == 0 {
+			if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
 				if err := writeHookAtomically(absHooksDir, hookPath, existing); err != nil {
 					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
 				}
