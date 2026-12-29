@@ -2,6 +2,18 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [Unreleased]
+
+### CI & Release Supply-Chain Hardening
+- **Release Supply-Chain Hardening (`.github/workflows/release.yml`):**
+  - Added SPDX JSON SBOM generation (`envguard_<tag>_sbom.spdx.json`) via SHA-pinned `anchore/sbom-action` in the read-only `build` job before computing `dist/checksums.txt` (so checksums cover all release archives and the SBOM).
+  - Added a read-only `workflow_dispatch` dry-run verification job (`verify-dry-run`) exercising `actions/upload-artifact` (`v7.0.2`) -> `actions/download-artifact` (`v8.0.2`), `sha256sum -c checksums.txt`, and SBOM validation while skipping signing, attestation, and release creation on non-tag runs.
+  - Guarded `publish` strictly to `refs/tags/v*` with scoped job-level permissions (`contents: write`, `id-token: write`, `attestations: write`), pre-publish checksum verification, keyless Cosign signing (`sigstore/cosign-installer`, producing `checksums.txt.sigstore.json`), and SLSA Build Level 2 GitHub build provenance attestations (`actions/attest-build-provenance`).
+- **macOS CI Runner Availability (`.github/workflows/ci.yml`):**
+  - Switched the `cross-platform-test` macOS matrix entry from `macos-latest` (arm64) to the officially supported, non-deprecated `macos-26-intel` standard x64 runner to avoid arm64 capacity queue timeouts while keeping full `go test -race` coverage.
+- **Verification Documentation (`README.md`, `SECURITY.md`):**
+  - Added release artifact verification instructions (`sha256sum -c`, `cosign verify-blob`, `gh attestation verify`, and SPDX SBOM inspection) applying starting from the next release after `v1.7.0`.
+
 ## [1.7.0] - 2026-12-29
 
 ### Cross-Platform CI, Test Speed, Supply-Chain Hygiene & High-Signal Rules

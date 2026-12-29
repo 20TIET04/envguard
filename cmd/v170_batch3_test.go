@@ -48,7 +48,7 @@ func TestV170Batch3WorkflowsAndDependabotHygiene(t *testing.T) {
 	checkPinnedUses(t, "ci.yml", ciRaw)
 	ciText := string(ciRaw)
 	for _, want := range []string{
-		"macos-latest",
+		"macos-26-intel",
 		"windows-latest",
 		"fail-fast: false",
 		"timeout-minutes: 20",
@@ -71,12 +71,31 @@ func TestV170Batch3WorkflowsAndDependabotHygiene(t *testing.T) {
 	checkPinnedUses(t, "release.yml", relRaw)
 	relText := string(relRaw)
 	for _, want := range []string{
+		"workflow_dispatch:",
+		"anchore/sbom-action@",
+		"sigstore/cosign-installer@",
+		"actions/attest-build-provenance@",
 		`govulncheck" -mode=binary dist/envguard`,
 		`govulncheck" -mode=binary dist/envguard.exe`,
+		"sha256sum -c checksums.txt",
+		"cosign sign-blob --yes",
+		"dist/checksums.txt.sigstore.json",
+		"startsWith(github.ref, 'refs/tags/v')",
 	} {
 		if !strings.Contains(relText, want) {
 			t.Errorf("release.yml missing expected entry %q", want)
 		}
+	}
+
+	for _, extra := range []string{
+		filepath.Join("..", ".github", "workflows", "codeql.yml"),
+		filepath.Join("..", "action.yml"),
+	} {
+		raw, err := os.ReadFile(extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPinnedUses(t, filepath.Base(extra), raw)
 	}
 
 	depRaw, err := os.ReadFile(filepath.Join("..", ".github", "dependabot.yml"))
