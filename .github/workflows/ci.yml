@@ -65,17 +65,18 @@ jobs:
     name: Test (${{ matrix.os }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            test_cmd: go test -race -count=1 ./...
+            test_cmd: go test -race -count=1 -timeout=10m ./...
           # windows-latest runs without -race because Go's race detector requires
           # CGO_ENABLED=1 with a matching 64-bit MinGW/GCC toolchain, which is not
           # guaranteed across runner updates (and release Windows binaries use CGO_ENABLED=0).
           - os: windows-latest
-            test_cmd: go test -count=1 ./...
+            test_cmd: go test -count=1 -timeout=10m ./...
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

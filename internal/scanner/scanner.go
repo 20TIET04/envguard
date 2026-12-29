@@ -224,7 +224,7 @@ func shouldSkipOversizedBinary(relPath string, sample []byte) bool {
 
 func oversizedFileFinding(relPath string, size int64) Finding {
 	return Finding{
-		File:        relPath,
+		File:        filepath.ToSlash(relPath),
 		Line:        0,
 		RuleID:      "SCAN-FILE-TOO-LARGE",
 		Description: fmt.Sprintf("Text file exceeds %d byte scan limit and was not scanned", maxFileSizeBytes),
@@ -248,6 +248,7 @@ func scanFileContentInternal(
 	sink *warnSink,
 	wantEnvKeys bool,
 ) ([]Finding, map[string]bool, bool, error) {
+	relPath = filepath.ToSlash(relPath)
 	text, skip := prepareTextContentForPathWithWarn(content, relPath, sink)
 	if skip {
 		return nil, nil, false, nil
@@ -656,12 +657,12 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 				envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
 				mu.Unlock()
 			}
-			if shouldSkipOversizedBinary(e.relPath, sample) {
+			if shouldSkipOversizedBinary(e.relSlash, sample) {
 				return
 			}
-			sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relSlash, e.size, maxFileSizeBytes)
 			mu.Lock()
-			findings = append(findings, oversizedFileFinding(e.relPath, e.size))
+			findings = append(findings, oversizedFileFinding(e.relSlash, e.size))
 			mu.Unlock()
 			return
 		}
@@ -677,9 +678,9 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 				return
 			}
 			if errors.Is(readErr, errFileTooLarge) {
-				sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+				sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relSlash, e.size, maxFileSizeBytes)
 				mu.Lock()
-				findings = append(findings, oversizedFileFinding(e.relPath, e.size))
+				findings = append(findings, oversizedFileFinding(e.relSlash, e.size))
 				if j.wantEnvKeys {
 					envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
 				}
@@ -687,7 +688,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 				return
 			}
 			mu.Lock()
-			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relPath, readErr))
+			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relSlash, readErr))
 			if j.wantEnvKeys {
 				envKeyResults[e.relSlash] = envKeyScanResult{failed: true}
 			}
@@ -695,7 +696,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return
 		}
 
-		fileFindings, envKeys, envKeysOK, fErr := scanFileContentInternal(content, e.relPath, rules, opts, j.checkEnvFlags, sink, j.wantEnvKeys)
+		fileFindings, envKeys, envKeysOK, fErr := scanFileContentInternal(content, e.relSlash, rules, opts, j.checkEnvFlags, sink, j.wantEnvKeys)
 		if len(fileFindings) > 0 || fErr != nil || j.wantEnvKeys {
 			mu.Lock()
 			findings = append(findings, fileFindings...)
@@ -1328,6 +1329,7 @@ func scanReader(r io.Reader, displayPath string, rules []Rule) ([]Finding, error
 }
 
 func scanReaderWithOptions(r io.Reader, displayPath string, rules []Rule, opts ScanOptions) ([]Finding, error) {
+	displayPath = filepath.ToSlash(displayPath)
 	lines, err := readAllLines(r)
 	if err != nil {
 		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)

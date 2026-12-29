@@ -223,8 +223,8 @@ func TestV170Batch2SinglePassDirWalkEnvFlagsAndGitignoreCache(t *testing.T) {
 	write("app/empty/.env", nil)
 
 	// Unignored NUL-padded .env in negated subdir must detect DEBUG and drift in single pass.
-	write("app/nul/.env", []byte("DEBUG\x00=true\nNUL_EXTRA=1\n"))
-	write("app/nul/.env.example", []byte("DEBUG=false\n"))
+	write("app/nul_bytes/.env", []byte("DEBUG\x00=true\nNUL_EXTRA=1\n"))
+	write("app/nul_bytes/.env.example", []byte("DEBUG=false\n"))
 
 	var warnBuf bytes.Buffer
 	findings, err := ScanDirWithOptions(dir, ScanOptions{WarnWriter: &warnBuf, Workers: 4})
@@ -285,12 +285,12 @@ func TestV170Batch2SinglePassDirWalkEnvFlagsAndGitignoreCache(t *testing.T) {
 		t.Errorf("expected HYGIENE-ENV-NOT-IGNORED for 0-byte unignored app/empty/.env, got %+v", findings)
 	}
 
-	// app/nul/.env (NUL-padded unignored)
-	if got := countRule("app/nul/.env", "HYGIENE-DEBUG-ENABLED", ""); got != 1 {
-		t.Errorf("expected 1 HYGIENE-DEBUG-ENABLED for NUL-padded app/nul/.env, got %d: %+v", got, findings)
+	// app/nul_bytes/.env (NUL-padded unignored)
+	if got := countRule("app/nul_bytes/.env", "HYGIENE-DEBUG-ENABLED", ""); got != 1 {
+		t.Errorf("expected 1 HYGIENE-DEBUG-ENABLED for NUL-padded app/nul_bytes/.env, got %d: %+v", got, findings)
 	}
-	if got := countRule("app/nul/.env.example", "HYGIENE-ENV-DRIFT", "NUL_EXTRA"); got != 1 {
-		t.Errorf("expected 1 HYGIENE-ENV-DRIFT for app/nul/.env.example, got %d: %+v", got, findings)
+	if got := countRule("app/nul_bytes/.env.example", "HYGIENE-ENV-DRIFT", "NUL_EXTRA"); got != 1 {
+		t.Errorf("expected 1 HYGIENE-ENV-DRIFT for app/nul_bytes/.env.example, got %d: %+v", got, findings)
 	}
 }
 
@@ -391,7 +391,7 @@ func TestV170Batch2WorkersValidationAndDeterministicParity(t *testing.T) {
 	write("docker-compose.yml", []byte("services:\n  web:\n    privileged: true\n    environment:\n      DB_PASSWORD: admin\n"))
 	write("services/a/.env", []byte("DEBUG=true\nAPI_TOKEN="+gh+"\nEXTRA_VAR=1\n"))
 	write("services/a/.env.example", []byte("DEBUG=false\nAPI_TOKEN=\n"))
-	write("nul.txt", []byte("KEY="+aws[:4]+"\x00"+aws[4:]+"\n"))
+	write("nul_bytes.txt", []byte("KEY="+aws[:4]+"\x00"+aws[4:]+"\n"))
 	write("big.txt", bytes.Repeat([]byte("T"), maxFileSizeBytes+256))
 	write("big.png", append(append([]byte{}, pngHeader...), bytes.Repeat([]byte{0x00, 0x01}, (maxFileSizeBytes+256)/2)...))
 

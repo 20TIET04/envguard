@@ -76,7 +76,7 @@ func RepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to find git root: %w", err)
 	}
-	p := strings.TrimSpace(string(out))
+	p := filepath.FromSlash(strings.TrimSpace(string(out)))
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}
@@ -84,19 +84,25 @@ func RepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve git root: %w", err)
 	}
-	return absP, nil
+	return canonicalizeExistingShortPath(absP), nil
 }
 
-// CommonDir returns the absolute path to the repository's common Git directory
-// (git rev-parse --git-common-dir), supporting linked git worktrees.
+// CommonDir returns the absolute canonical path to the repository's common Git
+// directory (git rev-parse --path-format=absolute --git-common-dir), supporting
+// linked git worktrees and normalizing Windows 8.3 short paths consistently.
 func CommonDir(dir string) (string, error) {
-	cmd := gitCommand(dir, "rev-parse", "--git-common-dir")
+	cmd := gitCommand(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("failed to locate git common directory: %w", err)
+		fallback := gitCommand(dir, "rev-parse", "--git-common-dir")
+		fallback.Stderr = newStderrBuffer()
+		out, err = fallback.Output()
+		if err != nil {
+			return "", fmt.Errorf("failed to locate git common directory: %w", err)
+		}
 	}
-	p := strings.TrimSpace(string(out))
+	p := filepath.FromSlash(strings.TrimSpace(string(out)))
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}
@@ -104,12 +110,51 @@ func CommonDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve git common directory: %w", err)
 	}
-	return absP, nil
+	return canonicalizeExistingShortPath(absP), nil
+}
+
+func resolveRawHooksPath(dir, hooksPath string) string {
+	hooksPath = strings.TrimSpace(hooksPath)
+	if strings.HasPrefix(hooksPath, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			hooksPath = filepath.Join(home, filepath.FromSlash(hooksPath[2:]))
+		}
+	}
+	p := filepath.FromSlash(hooksPath)
+	if !filepath.IsAbs(p) {
+		base := dir
+		if root, err := RepoRoot(dir); err == nil && root != "" {
+			base = root
+		} else if base == "" || base == "." {
+			if wd, wdErr := os.Getwd(); wdErr == nil {
+				base = wd
+			}
+		} else if !filepath.IsAbs(base) {
+			if absBase, absErr := filepath.Abs(base); absErr == nil {
+				base = absBase
+			}
+		}
+		base = strings.TrimRight(base, `/\`)
+		if base != "" {
+			// Concatenate without filepath.Clean so raw intermediate components
+			// (such as symdir/..) remain visible to os.Lstat validation.
+			p = base + string(filepath.Separator) + p
+		} else {
+			p = filepath.Join(dir, p)
+		}
+	}
+	return p
 }
 
 func HooksDir(dir string) (string, error) {
-	if eff, hasEff := EffectiveHooksPath(dir); hasEff && eff == "" {
+	eff, hasEff := EffectiveHooksPath(dir)
+	if hasEff && eff == "" {
 		return "", fmt.Errorf("core.hooksPath is configured to an empty path")
+	}
+	if hasEff {
+		if _, hasDirect := directEffectiveHooksPath(dir); !hasDirect {
+			return resolveRawHooksPath(dir, eff), nil
+		}
 	}
 	cmd := gitCommand(dir, "rev-parse", "--git-path", "hooks")
 	cmd.Stderr = newStderrBuffer()
@@ -144,10 +189,7 @@ func HooksDir(dir string) (string, error) {
 	return p, nil
 }
 
-// EffectiveHooksPath returns the effective core.hooksPath across environment,
-// worktree, local, global, system, and [include]/[includeIf] scopes if configured.
-// An explicit empty setting (core.hooksPath = "") returns ("", true).
-func EffectiveHooksPath(dir string) (string, bool) {
+func directEffectiveHooksPath(dir string) (string, bool) {
 	cmd := gitCommand(dir, "config", "--includes", "--get", "core.hooksPath")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
@@ -155,6 +197,19 @@ func EffectiveHooksPath(dir string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(string(out)), true
+}
+
+// EffectiveHooksPath returns the effective core.hooksPath across environment,
+// worktree, local, global, system, and [include]/[includeIf] scopes if configured.
+// An explicit empty setting (core.hooksPath = "") returns ("", true).
+func EffectiveHooksPath(dir string) (string, bool) {
+	if v, ok := directEffectiveHooksPath(dir); ok {
+		return v, true
+	}
+	if v, ok := resolveLocalIncludeIfHooksPath(dir); ok {
+		return v, true
+	}
+	return resolveGlobalIncludeIfHooksPath(dir)
 }
 
 // LocalHooksPath returns the local (or worktree-scoped) core.hooksPath if set in repository config,
@@ -168,10 +223,10 @@ func LocalHooksPath(dir string) (string, bool) {
 	cmd := gitCommand(dir, "config", "--includes", "--local", "--get", "core.hooksPath")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
-	if err != nil {
-		return "", false
+	if err == nil {
+		return strings.TrimSpace(string(out)), true
 	}
-	return strings.TrimSpace(string(out)), true
+	return resolveLocalIncludeIfHooksPath(dir)
 }
 
 // GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally),
@@ -190,7 +245,7 @@ func GlobalHooksPath(dir string) (string, bool) {
 	if out, err := systemCmd.Output(); err == nil {
 		return strings.TrimSpace(string(out)), true
 	}
-	return "", false
+	return resolveGlobalIncludeIfHooksPath(dir)
 }
 
 // StagedEntry describes a staged file path and its Git index blob SHA.

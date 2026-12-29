@@ -50,8 +50,10 @@ func TestV170Batch3WorkflowsAndDependabotHygiene(t *testing.T) {
 	for _, want := range []string{
 		"macos-latest",
 		"windows-latest",
-		"go test -race -count=1 ./...",
-		"go test -count=1 ./...",
+		"fail-fast: false",
+		"timeout-minutes: 20",
+		"go test -race -count=1 -timeout=10m ./...",
+		"go test -count=1 -timeout=10m ./...",
 		"FuzzDockerComposeReader",
 		"FuzzParseComposeShortPort",
 		"FuzzParseIgnoreDirectiveForLang",

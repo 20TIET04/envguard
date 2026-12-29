@@ -132,7 +132,8 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(goModRaw), "\ngo 1.24\n") {
+	goModNormalized := strings.ReplaceAll(string(goModRaw), "\r\n", "\n")
+	if !strings.Contains(goModNormalized, "\ngo 1.24\n") {
 		t.Errorf("expected go.mod to specify 'go 1.24', got:\n%s", string(goModRaw))
 	}
 
