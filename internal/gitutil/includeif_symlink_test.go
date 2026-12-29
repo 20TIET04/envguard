@@ -352,6 +352,100 @@ func TestCanonicalizeExistingSymlinksDotDotNoPrematureClean(t *testing.T) {
 	}
 }
 
+func TestCanonicalizeExistingPathWithExpandShortNoPrematureClean(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Layout:
+	//   <realBase>/runneradmin/real/a/b       (exists)
+	//   <realBase>/runneradmin/real/a/repo    (does NOT exist)
+	//   <realBase>/runneradmin/tmp/repo/.git  (EXISTS)
+	//   <realBase>/runneradmin/tmp/symLink    --> <realBase>/runneradmin/real/a/b
+	//   <realBase>/runneradmin/tmp/brokenLink --> <realBase>/does-not-exist-target
+	longUser := filepath.Join(realBase, "runneradmin")
+	realA := filepath.Join(longUser, "real", "a")
+	realB := filepath.Join(realA, "b")
+	if err := os.MkdirAll(realB, 0755); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := filepath.Join(longUser, "tmp")
+	tmpRepoGit := filepath.Join(tmpDir, "repo", ".git")
+	if err := os.MkdirAll(tmpRepoGit, 0755); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(tmpDir, "symLink")
+	if err := os.Symlink(realB, symLink); err != nil {
+		t.Skipf("symlinks not supported on this OS: %v", err)
+	}
+	brokenLink := filepath.Join(tmpDir, "brokenLink")
+	if err := os.Symlink(filepath.Join(realBase, "does-not-exist-target"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Windows GetLongPathNameW expanding 8.3 short component RUNNER~1 -> runneradmin
+	// (only expanding existing prefixes; never performing lexical filepath.Clean).
+	fakeExpandShort := func(s string) string {
+		return strings.ReplaceAll(s, "RUNNER~1", "runneradmin")
+	}
+
+	sep := string(filepath.Separator)
+	shortUser := filepath.Join(realBase, "RUNNER~1")
+
+	t.Run("symLink/../repo expands short prefix and resolves real/a/repo without collapsing to tmp/repo", func(t *testing.T) {
+		rawViaShort := shortUser + sep + "tmp" + sep + "symLink" + sep + ".." + sep + "repo"
+		want := filepath.Join(realA, "repo")
+		tmpRepo := filepath.Join(tmpDir, "repo")
+
+		got := canonicalizeExistingPath(rawViaShort, fakeExpandShort)
+		if got != want {
+			t.Fatalf("canonicalizeExistingPath(%q, fakeExpandShort) = %q, want %q (must not lexically collapse to %q)", rawViaShort, got, want, tmpRepo)
+		}
+
+		// Also verify end-to-end matchIncludeIfGitDir using canonicalizeExistingPath with fakeExpandShort.
+		canon := func(p string) string {
+			return canonicalizeExistingPath(p, fakeExpandShort)
+		}
+		cond := "gitdir:" + filepath.ToSlash(rawViaShort) + "/"
+		isWin := runtime.GOOS == "windows"
+		if matchIncludeIfGitDir(cond, tmpRepoGit, "", "", isWin, canon) {
+			t.Fatalf("%q falsely matched existing %q with expandShort enabled", cond, tmpRepoGit)
+		}
+		realARepoGit := filepath.Join(realA, "repo", ".git")
+		if !matchIncludeIfGitDir(cond, realARepoGit, "", "", isWin, canon) {
+			t.Fatalf("expected %q to match %q with expandShort enabled", cond, realARepoGit)
+		}
+	})
+
+	t.Run("brokenSymLink/../repo expands resolved prefix and preserves brokenLink/.. without collapsing", func(t *testing.T) {
+		rawBroken := shortUser + sep + "tmp" + sep + "brokenLink" + sep + ".." + sep + "repo"
+		wantBroken := brokenLink + sep + ".." + sep + "repo"
+
+		got := canonicalizeExistingPath(rawBroken, fakeExpandShort)
+		if got != wantBroken {
+			t.Fatalf("canonicalizeExistingPath(%q, fakeExpandShort) = %q, want %q (must not collapse brokenLink/..)", rawBroken, got, wantBroken)
+		}
+	})
+
+	t.Run("fast path on existing path expands short component", func(t *testing.T) {
+		// Create a real directory named SHORT~2 so EvalSymlinks fast path succeeds on POSIX too,
+		// and verify applyShort runs on the returned resolved path.
+		shortRealDir := filepath.Join(realBase, "SHORT~2", "leaf")
+		if err := os.MkdirAll(shortRealDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		expandFast := func(s string) string {
+			return strings.ReplaceAll(s, "SHORT~2", "expanded-short-2")
+		}
+		wantFast := filepath.Join(realBase, "expanded-short-2", "leaf")
+		if got := canonicalizeExistingPath(shortRealDir, expandFast); got != wantFast {
+			t.Fatalf("canonicalizeExistingPath(fast path) = %q, want %q", got, wantFast)
+		}
+	})
+}
+
 func TestHooksDirUnhonoredIncludeIfFailClosedAndSamePhysicalDir(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "empty-global.gitconfig"))
 	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(t.TempDir(), "empty-system.gitconfig"))

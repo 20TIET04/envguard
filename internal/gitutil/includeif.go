@@ -19,18 +19,20 @@ func canonicalizeExistingShortPath(p string) string {
 }
 
 // canonicalizeIncludeIfPath normalizes a path for [includeIf "gitdir:..."]
-// matching against Git's canonical git_dir. On Windows it first expands 8.3
-// short path components via canonicalizeExistingShortPath; on all platforms it
-// then resolves symlinks on the deepest existing prefix (e.g. macOS /var ->
-// /private/var) and re-attaches any non-existent trailing segments.
+// matching against Git's canonical git_dir. It walks existing path segments
+// left-to-right, expanding Windows 8.3 short names (on Windows) and resolving
+// symlinks (e.g. macOS /var -> /private/var) before applying "..", then
+// preserves any remaining unresolvable trailing segments verbatim without
+// premature lexical filepath.Clean collapsing.
 func canonicalizeIncludeIfPath(p string) string {
 	if p == "" {
 		return p
 	}
+	var expandShort func(string) string
 	if runtime.GOOS == "windows" {
-		p = canonicalizeExistingShortPath(p)
+		expandShort = canonicalizeShortPath
 	}
-	return canonicalizeExistingSymlinks(p)
+	return canonicalizeExistingPath(p, expandShort)
 }
 
 // canonicalizeExistingSymlinks walks an absolute path p left-to-right,
@@ -41,11 +43,23 @@ func canonicalizeIncludeIfPath(p string) string {
 // symlink resolution stops cleanly and the remaining trailing segments are
 // preserved. Empty and relative paths are returned unchanged.
 func canonicalizeExistingSymlinks(p string) string {
+	return canonicalizeExistingPath(p, nil)
+}
+
+func canonicalizeExistingPath(p string, expandShort func(string) string) string {
 	if p == "" || !filepath.IsAbs(p) {
 		return p
 	}
+	applyShort := func(s string) string {
+		if expandShort != nil && s != "" {
+			if expanded := expandShort(s); expanded != "" {
+				return expanded
+			}
+		}
+		return s
+	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
-		return resolved
+		return applyShort(resolved)
 	}
 
 	vol := filepath.VolumeName(p)
@@ -80,7 +94,9 @@ func canonicalizeExistingSymlinks(p string) string {
 
 	cur := root
 	if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
-		cur = resolved
+		cur = applyShort(resolved)
+	} else {
+		cur = applyShort(cur)
 	}
 
 	appendRemaining := func(base string, rem []string) string {
@@ -104,15 +120,24 @@ func canonicalizeExistingSymlinks(p string) string {
 			}
 			cur = filepath.Dir(cur)
 			if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
-				cur = resolved
+				cur = applyShort(resolved)
+			} else {
+				cur = applyShort(cur)
 			}
 		default:
 			candidate := joinPathSegmentRaw(cur, seg)
-			resolved, err := filepath.EvalSymlinks(candidate)
+			expandedCandidate := applyShort(candidate)
+			resolved, err := filepath.EvalSymlinks(expandedCandidate)
 			if err != nil || resolved == "" {
+				if expandedCandidate != candidate {
+					if rawResolved, rawErr := filepath.EvalSymlinks(candidate); rawErr == nil && rawResolved != "" {
+						cur = applyShort(rawResolved)
+						continue
+					}
+				}
 				return appendRemaining(cur, segments[idx:])
 			}
-			cur = resolved
+			cur = applyShort(resolved)
 		}
 	}
 	return cur
