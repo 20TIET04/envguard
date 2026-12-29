@@ -57,6 +57,8 @@ func RawPathPrefixes(rawPath string) []string {
 		switch {
 		case cur == "":
 			cur = seg
+		case !rooted && vol != "" && cur == vol:
+			cur += seg
 		case strings.HasSuffix(cur, sep):
 			cur += seg
 		default:

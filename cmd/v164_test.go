@@ -12,15 +12,10 @@ import (
 
 func buildEnvguardTestBinary(t *testing.T) string {
 	t.Helper()
-	binPath := filepath.Join(t.TempDir(), "envguard")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
+	if cachedEnvguardTestBinary == "" {
+		t.Fatal("envguard test binary was not initialized by TestMain")
 	}
-	build := exec.Command("go", "build", "-o", binPath, "..")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build envguard test binary: %v\n%s", err, string(out))
-	}
-	return binPath
+	return cachedEnvguardTestBinary
 }
 
 func runCLISplit(t *testing.T, binPath, cwd string, extraEnv []string, args ...string) (int, string, string) {
@@ -280,6 +275,9 @@ func TestV164CLIStagedColonAndDashPath(t *testing.T) {
 	aws := "AKIA" + "1234567890ABCDEF"
 
 	t.Run("N8 staged 0:secret.txt exits 1 via CLI", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows NTFS does not permit ':' in filenames")
+		}
 		repo := initCmdTestRepo(t)
 		if err := os.WriteFile(filepath.Join(repo, "0:secret.txt"), []byte("AWS_KEY="+aws+"\n"), 0644); err != nil {
 			t.Fatal(err)

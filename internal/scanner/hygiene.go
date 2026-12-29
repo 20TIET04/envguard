@@ -390,6 +390,7 @@ func CheckDockerComposeReaderWithOptions(r io.Reader, displayPath string, opts S
 }
 
 func checkDockerComposeReaderWithSink(r io.Reader, displayPath string, opts ScanOptions, sink *warnSink) ([]Finding, error) {
+	displayPath = filepath.ToSlash(displayPath)
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)
@@ -1736,6 +1737,7 @@ func buildEnvDriftFinding(relDir, exampleFile string, envKeys, exampleKeys map[s
 	}
 	sort.Strings(missing)
 
+	relDir = filepath.ToSlash(relDir)
 	displayExample := exampleFile
 	displayEnv := ".env"
 	if relDir != "." && relDir != "" {
@@ -2108,6 +2110,7 @@ func checkUnsafeEnvFlagsWithOptions(envPath, displayPath string, opts ScanOption
 }
 
 func checkUnsafeEnvFlagsReaderWithOptions(r io.Reader, displayPath string, opts ScanOptions) ([]Finding, error) {
+	displayPath = filepath.ToSlash(displayPath)
 	lines, err := readAllLines(r)
 	if err != nil {
 		return nil, fmt.Errorf("error scanning %s: %w", displayPath, err)

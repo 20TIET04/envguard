@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -166,9 +167,14 @@ func TestV170Batch2StagedEntriesFullSHAsAndSpecialPaths(t *testing.T) {
 	repo := initTestRepo(t)
 
 	specials := map[string][]byte{
-		"dir with space/0:colon.txt": []byte("alpha\n"),
-		"svc\t1/.env":                []byte("DEBUG=true\n"),
+		"dir with space/regular.txt": []byte("alpha\n"),
 		"empty.txt":                  {},
+	}
+	if runtime.GOOS != "windows" {
+		specials["dir with space/0:colon.txt"] = []byte("beta\n")
+		specials["svc\t1/.env"] = []byte("DEBUG=true\n")
+	} else {
+		specials["sub dir/.env"] = []byte("DEBUG=true\n")
 	}
 	for rel, data := range specials {
 		full := filepath.Join(repo, filepath.FromSlash(rel))

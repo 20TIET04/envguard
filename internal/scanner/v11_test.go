@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -210,8 +211,8 @@ func TestBroadIgnorePatternDoesNotHideSensitiveEnv(t *testing.T) {
 }
 
 func TestScanDirPropagatesReadError(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("skipping permission test when running as root")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("skipping POSIX chmod permission test on Windows or root")
 	}
 	dir := t.TempDir()
 	locked := filepath.Join(dir, "locked.txt")

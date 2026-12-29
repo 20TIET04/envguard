@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '15 4 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -57,3 +60,55 @@ jobs:
           ./envguard scan .
           ./envguard scan --history .
           ./envguard scan --sarif . > /dev/null
+
+  cross-platform-test:
+    name: Test (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            test_cmd: go test -race -count=1 -timeout=10m ./...
+          # windows-latest runs without -race because Go's race detector requires
+          # CGO_ENABLED=1 with a matching 64-bit MinGW/GCC toolchain, which is not
+          # guaranteed across runner updates (and release Windows binaries use CGO_ENABLED=0).
+          - os: windows-latest
+            test_cmd: go test -count=1 -timeout=10m ./...
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Run unit tests
+        run: ${{ matrix.test_cmd }}
+
+  # Runs in parallel with test-and-scan (5s/target on PR/push, 30s/target on weekly
+  # schedule or manual dispatch) so fuzzing catches regressions early without
+  # adding latency to the primary lint/test/scan job.
+  fuzz:
+    name: Bounded Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Run bounded fuzz targets
+        env:
+          FUZZ_TIME: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '30s' || '5s' }}
+        run: |
+          go test -run='^$' -fuzz='^FuzzDockerComposeReader$' -fuzztime="${FUZZ_TIME}" ./internal/scanner
+          go test -run='^$' -fuzz='^FuzzParseComposeShortPort$' -fuzztime="${FUZZ_TIME}" ./internal/scanner
+          go test -run='^$' -fuzz='^FuzzParseIgnoreDirectiveForLang$' -fuzztime="${FUZZ_TIME}" ./internal/scanner
+          go test -run='^$' -fuzz='^FuzzTerminalText$' -fuzztime="${FUZZ_TIME}" ./internal/sanitize

@@ -206,6 +206,42 @@ var compiledDefaultRules = []Rule{
 		Severity:    SeverityCritical,
 	},
 	{
+		ID:          "LINEAR-API-KEY",
+		Description: "Linear API Key detected",
+		Pattern:     regexp.MustCompile(`\blin_api_[A-Za-z0-9]{40}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "PLANETSCALE-TOKEN",
+		Description: "PlanetScale Token or Database Password detected",
+		Pattern:     regexp.MustCompile(`\bpscale_(?:tkn|oauth|pw)_[A-Za-z0-9_-]{32,64}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "SUPABASE-TOKEN",
+		Description: "Supabase Access Token or Secret API Key detected",
+		Pattern:     regexp.MustCompile(`\b(?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{24,64})\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "GROQ-API-KEY",
+		Description: "Groq API Key detected",
+		Pattern:     regexp.MustCompile(`\bgsk_[A-Za-z0-9]{48,64}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "DOPPLER-TOKEN",
+		Description: "Doppler API or Service Token detected",
+		Pattern:     regexp.MustCompile(`\bdp\.(?:pt|st|sa|scim|audit)\.[A-Za-z0-9]{40,44}\b`),
+		Severity:    SeverityCritical,
+	},
+	{
+		ID:          "GRAFANA-TOKEN",
+		Description: "Grafana API or Service Account Token detected",
+		Pattern:     regexp.MustCompile(`\b(?:glsa_[A-Za-z0-9]{32}_[a-fA-F0-9]{8}\b|glc_eyJ[A-Za-z0-9+/_-]{20,}={0,2})`),
+		Severity:    SeverityCritical,
+	},
+	{
 		ID:          "JWT-TOKEN",
 		Description: "Hardcoded JSON Web Token (JWT) detected",
 		Pattern:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
@@ -630,6 +666,34 @@ func isValidAuthHeaderSecret(secret string) bool {
 		return false
 	}
 	return ShannonEntropy(tok) >= 3.0
+}
+
+func stripProviderTokenPrefix(secret string) string {
+	prefixes := []string{
+		"lin_api_",
+		"pscale_tkn_", "pscale_oauth_", "pscale_pw_",
+		"sb_secret_", "sbp_",
+		"gsk_",
+		"dp.pt.", "dp.st.", "dp.sa.", "dp.scim.", "dp.audit.",
+		"glsa_", "glc_eyJ",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(secret, p) {
+			return secret[len(p):]
+		}
+	}
+	return secret
+}
+
+func isValidPrefixedProviderToken(secret string) bool {
+	if isLikelyPlaceholder(secret) {
+		return false
+	}
+	body := stripProviderTokenPrefix(secret)
+	if isLikelyPlaceholder(body) {
+		return false
+	}
+	return ShannonEntropy(body) >= 2.5
 }
 
 // userInfoPasswordSeparator returns the index of the ':' separating user and
