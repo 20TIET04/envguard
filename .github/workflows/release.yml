@@ -97,7 +97,7 @@ jobs:
         run: |
           cd dist
           test -s "${SBOM_FILE}"
-          jq -e '.spdxVersion and .packages' "${SBOM_FILE}" > /dev/null
+          jq -e '(.spdxVersion | type == "string" and startswith("SPDX-")) and (.packages | type == "array" and length > 0) and all(.packages[]; (.name | type == "string") and (.name | length > 0)) and any(.packages[]; .name == "github.com/20TIET04/envguard") and any(.packages[]; .name == "github.com/spf13/cobra")' "${SBOM_FILE}" > /dev/null
           LC_ALL=C sha256sum *.tar.gz *.zip "${SBOM_FILE}" > checksums.txt
           sha256sum -c checksums.txt
 
@@ -111,7 +111,7 @@ jobs:
 
   verify-dry-run:
     needs: build
-    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -133,11 +133,11 @@ jobs:
             echo "Expected exactly 1 SPDX SBOM file in dist/, found ${#sboms[@]}"
             exit 1
           fi
-          jq -e '.spdxVersion and .packages' "${sboms[0]}" > /dev/null
+          jq -e '(.spdxVersion | type == "string" and startswith("SPDX-")) and (.packages | type == "array" and length > 0) and all(.packages[]; (.name | type == "string") and (.name | length > 0)) and any(.packages[]; .name == "github.com/20TIET04/envguard") and any(.packages[]; .name == "github.com/spf13/cobra")' "${sboms[0]}" > /dev/null
 
   publish:
     needs: build
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

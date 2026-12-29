@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -146,16 +147,63 @@ func resolveRawHooksPath(dir, hooksPath string) string {
 	return p
 }
 
-func HooksDir(dir string) (string, error) {
-	eff, hasEff := EffectiveHooksPath(dir)
-	if hasEff && eff == "" {
-		return "", fmt.Errorf("core.hooksPath is configured to an empty path")
+// UnhonoredIncludeIfHooksPathError indicates that envguard's canonicalized
+// [includeIf] fallback matched a core.hooksPath value that Git itself does not
+// honor (so `git rev-parse --git-path hooks` points to a different directory).
+type UnhonoredIncludeIfHooksPathError struct {
+	ConfiguredHooksPath string
+	FallbackHooksDir    string
+	GitHooksDir         string
+}
+
+func (e *UnhonoredIncludeIfHooksPathError) Error() string {
+	return fmt.Sprintf(
+		"refusing to install hook: [includeIf] configures core.hooksPath=%q (%s), but Git itself does not honor that [includeIf] pattern and resolves hooks to %s; update the [includeIf] pattern to the canonical real path or set core.hooksPath locally with 'git config --local core.hooksPath <dir>'",
+		e.ConfiguredHooksPath, e.FallbackHooksDir, e.GitHooksDir,
+	)
+}
+
+func normalizeHooksDirForComparison(p string) string {
+	p = filepath.FromSlash(strings.TrimSpace(p))
+	if p == "" {
+		return ""
 	}
-	if hasEff {
-		if _, hasDirect := directEffectiveHooksPath(dir); !hasDirect {
-			return resolveRawHooksPath(dir, eff), nil
+	if !filepath.IsAbs(p) {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			if strings.HasSuffix(wd, string(filepath.Separator)) || strings.HasSuffix(wd, "/") {
+				p = wd + p
+			} else {
+				p = wd + string(filepath.Separator) + p
+			}
+		} else if absP, err := filepath.Abs(p); err == nil && absP != "" {
+			p = absP
 		}
 	}
+	return canonicalizeIncludeIfPath(p)
+}
+
+func sameCanonicalHooksDir(a, b string) bool {
+	normA := normalizeHooksDirForComparison(a)
+	normB := normalizeHooksDirForComparison(b)
+	if normA == "" || normB == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(normA, normB) {
+			return true
+		}
+	} else if normA == normB {
+		return true
+	}
+	if infoA, errA := os.Stat(normA); errA == nil {
+		if infoB, errB := os.Stat(normB); errB == nil && os.SameFile(infoA, infoB) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitRevParseHooksDir(dir string) (string, error) {
 	cmd := gitCommand(dir, "rev-parse", "--git-path", "hooks")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
@@ -187,6 +235,31 @@ func HooksDir(dir string) (string, error) {
 		}
 	}
 	return p, nil
+}
+
+func HooksDir(dir string) (string, error) {
+	eff, hasEff := EffectiveHooksPath(dir)
+	if hasEff && strings.TrimSpace(eff) == "" {
+		return "", fmt.Errorf("core.hooksPath is configured to an empty path")
+	}
+	gitHooksDir, err := gitRevParseHooksDir(dir)
+	if err != nil {
+		return "", err
+	}
+	if hasEff {
+		if _, hasDirect := directEffectiveHooksPath(dir); !hasDirect {
+			fallbackDir := resolveRawHooksPath(dir, eff)
+			if !sameCanonicalHooksDir(fallbackDir, gitHooksDir) {
+				return "", &UnhonoredIncludeIfHooksPathError{
+					ConfiguredHooksPath: eff,
+					FallbackHooksDir:    fallbackDir,
+					GitHooksDir:         gitHooksDir,
+				}
+			}
+			return fallbackDir, nil
+		}
+	}
+	return gitHooksDir, nil
 }
 
 func directEffectiveHooksPath(dir string) (string, bool) {

@@ -250,4 +250,274 @@ func TestCanonicalizeExistingSymlinksEdgeCases(t *testing.T) {
 			t.Fatalf("canonicalizeExistingSymlinks(permission error) = %q, want %q", got, wantNoAccess)
 		}
 	}
+
+	// Broken symlink followed by .. must stop safely without collapsing broken-link/..
+	brokenDotDot := broken + string(filepath.Separator) + ".." + string(filepath.Separator) + "other"
+	if got := canonicalizeExistingSymlinks(brokenDotDot); got != brokenDotDot {
+		t.Fatalf("canonicalizeExistingSymlinks(broken/..) = %q, want %q", got, brokenDotDot)
+	}
+
+	// Symlink loop followed by .. must stop safely without panicking or collapsing loop-a/..
+	loopDotDot := loopA + string(filepath.Separator) + ".." + string(filepath.Separator) + "other"
+	if got := canonicalizeExistingSymlinks(loopDotDot); got != loopDotDot {
+		t.Fatalf("canonicalizeExistingSymlinks(loop/..) = %q, want %q", got, loopDotDot)
+	}
+
+	// "." segments and ".." at filesystem root behave safely without panicking.
+	sep := string(filepath.Separator)
+	root := filepath.VolumeName(realBase) + sep
+	if got := canonicalizeExistingSymlinks(root + ".."); got != root {
+		t.Fatalf("canonicalizeExistingSymlinks(root/..) = %q, want %q", got, root)
+	}
+	if got := canonicalizeExistingSymlinks(root + ".." + sep + ".." + sep + "."); got != root {
+		t.Fatalf("canonicalizeExistingSymlinks(root/../..) = %q, want %q", got, root)
+	}
+	missingAtRoot := root + ".." + sep + "nonexistent-envguard-root-leaf"
+	wantMissingAtRoot := root + "nonexistent-envguard-root-leaf"
+	if got := canonicalizeExistingSymlinks(missingAtRoot); got != wantMissingAtRoot {
+		t.Fatalf("canonicalizeExistingSymlinks(root/../missing) = %q, want %q", got, wantMissingAtRoot)
+	}
+	withDots := symLink + sep + "." + sep + "nonexistent" + sep + "." + sep + "deep"
+	if got := canonicalizeExistingSymlinks(withDots); got != wantMissing {
+		t.Fatalf("canonicalizeExistingSymlinks(dot segments) = %q, want %q", got, wantMissing)
+	}
+}
+
+func TestCanonicalizeExistingSymlinksDotDotNoPrematureClean(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Layout:
+	//   <realBase>/real/a/b          (exists)
+	//   <realBase>/real/a/repo       (does NOT exist)
+	//   <realBase>/tmp/repo/.git     (EXISTS)
+	//   <realBase>/tmp/symLink  -->  <realBase>/real/a/b
+	realA := filepath.Join(realBase, "real", "a")
+	realB := filepath.Join(realA, "b")
+	if err := os.MkdirAll(realB, 0755); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := filepath.Join(realBase, "tmp")
+	tmpRepoGit := filepath.Join(tmpDir, "repo", ".git")
+	if err := os.MkdirAll(tmpRepoGit, 0755); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(tmpDir, "symLink")
+	if err := os.Symlink(realB, symLink); err != nil {
+		t.Skipf("symlinks not supported on this OS: %v", err)
+	}
+
+	sep := string(filepath.Separator)
+	rawPath := symLink + sep + ".." + sep + "repo"
+	wantPath := filepath.Join(realA, "repo")
+	tmpRepo := filepath.Join(tmpDir, "repo")
+
+	got := canonicalizeExistingSymlinks(rawPath)
+	if got != wantPath {
+		t.Fatalf("M-01 reproduced: canonicalizeExistingSymlinks(%q) = %q, want %q (must not lexically collapse to %q)", rawPath, got, wantPath, tmpRepo)
+	}
+
+	// With "." segments interleaved around "..".
+	rawWithDots := symLink + sep + "." + sep + ".." + sep + "." + sep + "repo"
+	if gotDots := canonicalizeExistingSymlinks(rawWithDots); gotDots != wantPath {
+		t.Fatalf("canonicalizeExistingSymlinks(%q) = %q, want %q", rawWithDots, gotDots, wantPath)
+	}
+
+	// matchIncludeIfGitDir must NOT falsely match <tmpDir>/repo/.git, and MUST match <realA>/repo/.git.
+	cond := "gitdir:" + filepath.ToSlash(rawPath) + "/"
+	isWin := runtime.GOOS == "windows"
+	if matchIncludeIfGitDir(cond, tmpRepoGit, "", "", isWin, canonicalizeIncludeIfPath) {
+		t.Fatalf("M-01 reproduced: %q falsely matched existing %q via premature lexical clean", cond, tmpRepoGit)
+	}
+	realARepoGit := filepath.Join(realA, "repo", ".git")
+	if !matchIncludeIfGitDir(cond, realARepoGit, "", "", isWin, canonicalizeIncludeIfPath) {
+		t.Fatalf("expected %q to match %q", cond, realARepoGit)
+	}
+
+	// Symlink resolving to "/" must not produce "//" in canonicalizeExistingSymlinks or matchIncludeIfGitDir.
+	if runtime.GOOS != "windows" {
+		symToRoot := filepath.Join(realBase, "sym-root")
+		if err := os.Symlink("/", symToRoot); err != nil {
+			t.Fatal(err)
+		}
+		if gotRootLeaf := canonicalizeExistingSymlinks(symToRoot + "/nonexistent-envguard-leaf"); gotRootLeaf != "/nonexistent-envguard-leaf" {
+			t.Fatalf("canonicalizeExistingSymlinks(symToRoot/missing) = %q, want /nonexistent-envguard-leaf", gotRootLeaf)
+		}
+		if !matchIncludeIfGitDir("gitdir:"+filepath.ToSlash(symToRoot)+"/*/", "/etc/.git", "", "", false, canonicalizeIncludeIfPath) {
+			t.Fatalf("expected gitdir:%s/*/ to match /etc/.git without double-slash", filepath.ToSlash(symToRoot))
+		}
+	}
+}
+
+func TestCanonicalizeExistingPathWithExpandShortNoPrematureClean(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Layout:
+	//   <realBase>/runneradmin/real/a/b       (exists)
+	//   <realBase>/runneradmin/real/a/repo    (does NOT exist)
+	//   <realBase>/runneradmin/tmp/repo/.git  (EXISTS)
+	//   <realBase>/runneradmin/tmp/symLink    --> <realBase>/runneradmin/real/a/b
+	//   <realBase>/runneradmin/tmp/brokenLink --> <realBase>/does-not-exist-target
+	longUser := filepath.Join(realBase, "runneradmin")
+	realA := filepath.Join(longUser, "real", "a")
+	realB := filepath.Join(realA, "b")
+	if err := os.MkdirAll(realB, 0755); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := filepath.Join(longUser, "tmp")
+	tmpRepoGit := filepath.Join(tmpDir, "repo", ".git")
+	if err := os.MkdirAll(tmpRepoGit, 0755); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(tmpDir, "symLink")
+	if err := os.Symlink(realB, symLink); err != nil {
+		t.Skipf("symlinks not supported on this OS: %v", err)
+	}
+	brokenLink := filepath.Join(tmpDir, "brokenLink")
+	if err := os.Symlink(filepath.Join(realBase, "does-not-exist-target"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Windows GetLongPathNameW expanding 8.3 short component RUNNER~1 -> runneradmin
+	// (only expanding existing prefixes; never performing lexical filepath.Clean).
+	fakeExpandShort := func(s string) string {
+		return strings.ReplaceAll(s, "RUNNER~1", "runneradmin")
+	}
+
+	sep := string(filepath.Separator)
+	shortUser := filepath.Join(realBase, "RUNNER~1")
+
+	t.Run("symLink/../repo expands short prefix and resolves real/a/repo without collapsing to tmp/repo", func(t *testing.T) {
+		rawViaShort := shortUser + sep + "tmp" + sep + "symLink" + sep + ".." + sep + "repo"
+		want := filepath.Join(realA, "repo")
+		tmpRepo := filepath.Join(tmpDir, "repo")
+
+		got := canonicalizeExistingPath(rawViaShort, fakeExpandShort)
+		if got != want {
+			t.Fatalf("canonicalizeExistingPath(%q, fakeExpandShort) = %q, want %q (must not lexically collapse to %q)", rawViaShort, got, want, tmpRepo)
+		}
+
+		// Also verify end-to-end matchIncludeIfGitDir using canonicalizeExistingPath with fakeExpandShort.
+		canon := func(p string) string {
+			return canonicalizeExistingPath(p, fakeExpandShort)
+		}
+		cond := "gitdir:" + filepath.ToSlash(rawViaShort) + "/"
+		isWin := runtime.GOOS == "windows"
+		if matchIncludeIfGitDir(cond, tmpRepoGit, "", "", isWin, canon) {
+			t.Fatalf("%q falsely matched existing %q with expandShort enabled", cond, tmpRepoGit)
+		}
+		realARepoGit := filepath.Join(realA, "repo", ".git")
+		if !matchIncludeIfGitDir(cond, realARepoGit, "", "", isWin, canon) {
+			t.Fatalf("expected %q to match %q with expandShort enabled", cond, realARepoGit)
+		}
+	})
+
+	t.Run("brokenSymLink/../repo expands resolved prefix and preserves brokenLink/.. without collapsing", func(t *testing.T) {
+		rawBroken := shortUser + sep + "tmp" + sep + "brokenLink" + sep + ".." + sep + "repo"
+		wantBroken := brokenLink + sep + ".." + sep + "repo"
+
+		got := canonicalizeExistingPath(rawBroken, fakeExpandShort)
+		if got != wantBroken {
+			t.Fatalf("canonicalizeExistingPath(%q, fakeExpandShort) = %q, want %q (must not collapse brokenLink/..)", rawBroken, got, wantBroken)
+		}
+	})
+
+	t.Run("fast path on existing path expands short component", func(t *testing.T) {
+		// Create a real directory named SHORT~2 so EvalSymlinks fast path succeeds on POSIX too,
+		// and verify applyShort runs on the returned resolved path.
+		shortRealDir := filepath.Join(realBase, "SHORT~2", "leaf")
+		if err := os.MkdirAll(shortRealDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		expandFast := func(s string) string {
+			return strings.ReplaceAll(s, "SHORT~2", "expanded-short-2")
+		}
+		wantFast := filepath.Join(realBase, "expanded-short-2", "leaf")
+		if got := canonicalizeExistingPath(shortRealDir, expandFast); got != wantFast {
+			t.Fatalf("canonicalizeExistingPath(fast path) = %q, want %q", got, wantFast)
+		}
+	})
+}
+
+func TestHooksDirUnhonoredIncludeIfFailClosedAndSamePhysicalDir(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "empty-global.gitconfig"))
+	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(t.TempDir(), "empty-system.gitconfig"))
+
+	base := t.TempDir()
+	realVar := filepath.Join(base, "private", "var")
+	realFolders := filepath.Join(realVar, "folders")
+	if err := os.MkdirAll(realFolders, 0755); err != nil {
+		t.Fatal(err)
+	}
+	symVar := filepath.Join(base, "var")
+	if err := os.Symlink(realVar, symVar); err != nil {
+		t.Skipf("symlinks not supported on this OS: %v", err)
+	}
+
+	initRepo := func(t *testing.T, name, hooksVal string) (string, string) {
+		t.Helper()
+		realRepo := filepath.Join(realFolders, name)
+		symRepo := filepath.Join(symVar, "folders", name)
+		if err := os.MkdirAll(realRepo, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, realRepo, "init")
+		runGit(t, realRepo, "config", "user.name", "Test User")
+		runGit(t, realRepo, "config", "user.email", "test@example.com")
+
+		incFile := filepath.Join(symVar, "folders", name+".gitconfig")
+		if err := os.WriteFile(incFile, []byte("[core]\n\thooksPath = "+hooksVal+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(filepath.Join(realRepo, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, wErr := f.WriteString("\n[includeIf \"gitdir:" + filepath.ToSlash(symRepo) + "/\"]\n\tpath = " + filepath.ToSlash(incFile) + "\n")
+		_ = f.Close()
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		return realRepo, symRepo
+	}
+
+	t.Run("fails closed when unhonored symlinked includeIf diverges from git hooks dir", func(t *testing.T) {
+		realRepo, _ := initRepo(t, "repo-githooks", ".githooks")
+		_, err := HooksDir(realRepo)
+		if err == nil {
+			t.Fatalf("H-01 reproduced: expected HooksDir to fail closed for unhonored [includeIf] core.hooksPath=.githooks")
+		}
+		if !strings.Contains(err.Error(), "[includeIf]") {
+			t.Fatalf("expected actionable [includeIf] error, got %q", err.Error())
+		}
+	})
+
+	t.Run("succeeds when fallback resolves to the same physical directory as git hooks dir", func(t *testing.T) {
+		realRepo, _ := initRepo(t, "repo-same-rel", ".git/hooks")
+		got, err := HooksDir(realRepo)
+		if err != nil {
+			t.Fatalf("expected HooksDir to succeed when fallback matches git hooks dir, got error: %v", err)
+		}
+		if !sameCanonicalHooksDir(got, filepath.Join(realRepo, ".git", "hooks")) {
+			t.Fatalf("HooksDir = %q, expected same physical directory as %q", got, filepath.Join(realRepo, ".git", "hooks"))
+		}
+
+		// Also verify symlink-aliased path pointing to the exact same physical .git/hooks dir.
+		realRepo2, symRepo2 := initRepo(t, "repo-same-sym", filepath.ToSlash(filepath.Join(symVar, "folders", "repo-same-sym", ".git", "hooks")))
+		_ = symRepo2
+		got2, err2 := HooksDir(realRepo2)
+		if err2 != nil {
+			t.Fatalf("expected HooksDir to succeed when symlink-normalized fallback matches git hooks dir, got error: %v", err2)
+		}
+		if !sameCanonicalHooksDir(got2, filepath.Join(realRepo2, ".git", "hooks")) {
+			t.Fatalf("HooksDir = %q, expected same physical directory as %q", got2, filepath.Join(realRepo2, ".git", "hooks"))
+		}
+	})
 }

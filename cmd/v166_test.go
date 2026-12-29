@@ -98,6 +98,39 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 		t.Errorf("EG-10 reproduced: expected release.yml top-level permissions to be strictly contents=read, got %v", relWf.Permissions)
 	}
 
+	isValidPublishGuard := func(expr string) bool {
+		s := strings.TrimSpace(expr)
+		s = strings.TrimPrefix(s, "${{")
+		s = strings.TrimSuffix(s, "}}")
+		s = strings.TrimSpace(s)
+		if s == "" || strings.Contains(s, "!startsWith") || strings.Contains(s, "||") {
+			return false
+		}
+		hasPushEvent := false
+		hasTagRef := false
+		for _, clause := range strings.Split(s, "&&") {
+			c := strings.TrimSpace(clause)
+			if c == "github.event_name == 'push'" {
+				hasPushEvent = true
+			}
+			if c == "startsWith(github.ref, 'refs/tags/v')" {
+				hasTagRef = true
+			}
+		}
+		return hasPushEvent && hasTagRef
+	}
+	for _, badGuard := range []string{
+		"",
+		"${{ startsWith(github.ref, 'refs/tags/v') }}",
+		"${{ github.event_name == 'push' || startsWith(github.ref, 'refs/tags/v') }}",
+		"${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') }}",
+		"${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v') }}",
+	} {
+		if isValidPublishGuard(badGuard) {
+			t.Fatalf("publish guard validator unexpectedly accepted %q", badGuard)
+		}
+	}
+
 	foundReadOnlyBuildJob := false
 	foundReadOnlyDryRunJob := false
 	foundWritePublishJob := false
@@ -120,10 +153,8 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 			}
 		}
 		if !publishesRelease {
-			for _, forbidden := range []string{"contents", "id-token", "attestations"} {
-				if job.Permissions[forbidden] == "write" {
-					t.Errorf("EG-10 reproduced: non-publish job %q in release.yml holds %s: write", jobName, forbidden)
-				}
+			if len(job.Permissions) != 1 || job.Permissions["contents"] != "read" {
+				t.Errorf("EG-10 reproduced: non-publish job %q in release.yml permissions = %v, want strictly contents=read", jobName, job.Permissions)
 			}
 		}
 		if runsTests && job.Permissions["contents"] == "read" {
@@ -141,8 +172,8 @@ func TestV166EG10WorkflowPermissionsAndGoToolchain(t *testing.T) {
 			} else {
 				t.Errorf("publish job %q permissions = %v, want strictly contents/id-token/attestations write", jobName, job.Permissions)
 			}
-			if !strings.Contains(job.If, "startsWith(github.ref, 'refs/tags/v')") {
-				t.Errorf("publish job %q must be guarded by startsWith(github.ref, 'refs/tags/v'), got %q", jobName, job.If)
+			if !isValidPublishGuard(job.If) {
+				t.Errorf("publish job %q must be guarded by github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') (without !startsWith or ||), got %q", jobName, job.If)
 			}
 		}
 	}

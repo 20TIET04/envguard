@@ -72,7 +72,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run envguard
-        uses: 20TIET04/envguard@v1.7.0
+        uses: 20TIET04/envguard@v1.7.1
         with:
           mode: dir # dir, history, or staged
           no-ignore: "true" # Recommended for strict CI enforcement (pair with baseline for legacy findings)
@@ -92,7 +92,7 @@ Add this to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/20TIET04/envguard
-    rev: v1.7.0
+    rev: v1.7.1
     hooks:
       - id: envguard
 ```
@@ -169,7 +169,7 @@ fixtures/.env
 
 ## Verifying Release Artifacts
 
-> **Note:** Keyless Cosign signatures, SPDX SBOMs, and GitHub build provenance attestations apply starting from the **next release after `v1.7.0`** (earlier releases including `v1.7.0` include `checksums.txt` only).
+> **Note:** Keyless Cosign signatures, SPDX SBOMs, and GitHub build provenance attestations apply starting with **`v1.7.1`** (earlier releases including `v1.7.0` include `checksums.txt` only).
 
 1. **Verify SHA-256 checksums** (covers all platform archives and the SPDX SBOM):
 
