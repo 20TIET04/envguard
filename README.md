@@ -1,10 +1,13 @@
 # envguard
 
 [![CI](https://github.com/20TIET04/envguard/actions/workflows/ci.yml/badge.svg)](https://github.com/20TIET04/envguard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/20TIET04/envguard)](https://github.com/20TIET04/envguard/releases/latest)
 [![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **"Is your repo safe to push?"** — A fast, single-binary Go CLI for pre-push readiness checks. `envguard` catches leaked secrets (in working files, staged commits, and Git history) **and** common configuration hygiene mistakes (`.env` / `*.env` / `.envrc` files, `.gitignore` gaps, `.env.example` drift, and risky `docker-compose.yml` settings) with clear, actionable fix hints.
+
+**Verified Releases (`v1.7.1`):** Starting with `v1.7.1`, releases ship 5 platform archives, SHA-256 `checksums.txt`, keyless Cosign signatures (`checksums.txt.sigstore.json`), an SPDX SBOM, and SLSA build provenance attestations. See the [v1.7.1 release](https://github.com/20TIET04/envguard/releases/tag/v1.7.1) for published assets.
 
 ## Sample Output
 
