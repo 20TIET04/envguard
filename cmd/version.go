@@ -7,7 +7,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags in release builds.
-var Version = "1.7.0"
+var Version = "1.7.1"
 
 var versionCmd = &cobra.Command{
 	Use:   "version",

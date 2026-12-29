@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -94,9 +95,14 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		}
 	}
 
+	var unhonoredIncludeIfErr *gitutil.UnhonoredIncludeIfHooksPathError
 	rawHooksDir, err := gitutil.HooksDir(repoDir)
 	if err != nil {
-		return err
+		if errors.As(err, &unhonoredIncludeIfErr) {
+			rawHooksDir = unhonoredIncludeIfErr.FallbackHooksDir
+		} else {
+			return err
+		}
 	}
 
 	if err := rejectSymlinkHooksDir(rawHooksDir); err != nil {
@@ -158,6 +164,10 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		}
 		fmt.Fprintf(errOut, "warning: global core.hooksPath is set to %q; installing here will affect all Git repositories on this machine.\n", sanitize.TerminalText(globalHooks))
 		fmt.Fprintf(errOut, "hint: to use repository-local hooks instead, run: git config --local core.hooksPath .git/hooks\n")
+	}
+
+	if unhonoredIncludeIfErr != nil {
+		return unhonoredIncludeIfErr
 	}
 
 	if err := os.MkdirAll(absHooksDir, 0755); err != nil {

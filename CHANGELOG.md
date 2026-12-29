@@ -2,17 +2,26 @@
 
 All notable changes to `envguard` are documented in this file.
 
-## [Unreleased]
+## [1.7.1] - 2026-12-29
+
+### Security Fixes & Hardening
+- **Symlink-Aware `[includeIf]` Path Matching & `symLink/..` Normalization (`PR #18`, `RT4-01` macOS fix, `M-01`):**
+  - Canonicalized symlinked path prefixes (e.g. macOS `/var -> /private/var`) during `[includeIf "gitdir:..."]` and `[includeIf "gitdir/i:..."]` matching in `internal/gitutil/includeif.go` (`canonicalizeIncludeIfPath`, `canonicalizeExistingSymlinks`) while returning literal configured `core.hooksPath` values so escaping hooks path rejections trigger reliably across macOS, Linux, and Windows.
+  - Updated `canonicalizeExistingSymlinks` to walk path segments left-to-right and resolve existing segments via `filepath.EvalSymlinks` before applying `..`, eliminating premature `filepath.Clean` lexical collapse of `symLink/..` while preserving Windows drive/UNC roots and stopping cleanly on non-existent paths, broken symlinks, loops, or permission errors.
+- **Fail-Closed `envguard init` on Unhonored `[includeIf]` Hooks Paths (`H-01`):**
+  - Updated `gitutil.HooksDir` (`internal/gitutil/git.go`) and `installPreCommitHookWithOptions` (`cmd/init.go`) so that when envguard's canonicalized `[includeIf]` fallback matches a `core.hooksPath` that Git itself does not honor (diverging from the canonicalized `git rev-parse --git-path hooks` directory), `envguard init` fails closed with exit code `2` and an actionable error instead of installing a dead hook, while preserving existing escaping/relative/global `core.hooksPath` rejections first and allowing paths resolving to the same physical directory.
 
 ### CI & Release Supply-Chain Hardening
-- **Release Supply-Chain Hardening (`.github/workflows/release.yml`):**
-  - Added SPDX JSON SBOM generation (`envguard_<tag>_sbom.spdx.json`) via SHA-pinned `anchore/sbom-action` in the read-only `build` job before computing `dist/checksums.txt` (so checksums cover all release archives and the SBOM).
-  - Added a read-only `workflow_dispatch` dry-run verification job (`verify-dry-run`) exercising `actions/upload-artifact` (`v7.0.2`) -> `actions/download-artifact` (`v8.0.2`), `sha256sum -c checksums.txt`, and SBOM validation while skipping signing, attestation, and release creation on non-tag runs.
-  - Guarded `publish` strictly to `refs/tags/v*` with scoped job-level permissions (`contents: write`, `id-token: write`, `attestations: write`), pre-publish checksum verification, keyless Cosign signing (`sigstore/cosign-installer`, producing `checksums.txt.sigstore.json`), and SLSA Build Level 2 GitHub build provenance attestations (`actions/attest-build-provenance`).
+- **Release Supply-Chain Hardening (`.github/workflows/release.yml`, `cmd/v166_test.go`, `PR #17`, `M-03`–`M-05`):**
+  - Added SPDX JSON SBOM generation (`envguard_<tag>_sbom.spdx.json`) via SHA-pinned `anchore/sbom-action` in the read-only `build` job before computing `dist/checksums.txt`, with hardened `jq -e` validation checking the `SPDX-` version prefix, non-empty `.packages` array with valid non-empty string names, and expected `github.com/20TIET04/envguard` and `github.com/spf13/cobra` entries.
+  - Added a read-only `workflow_dispatch` dry-run verification job (`verify-dry-run`, guarded to `github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')`) exercising `actions/upload-artifact` (`v7.0.2`) -> `actions/download-artifact` (`v8.0.2`), `sha256sum -c checksums.txt`, and SBOM validation while skipping signing, attestation, and release creation on non-push or non-tag runs.
+  - Guarded `publish` strictly to `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')` with scoped job-level permissions (`contents: write`, `id-token: write`, `attestations: write`), pre-publish checksum verification, keyless Cosign signing (`sigstore/cosign-installer`, producing `checksums.txt.sigstore.json`), and SLSA Build Level 2 GitHub build provenance attestations (`actions/attest-build-provenance`), enforced by tightened least-privilege and publish-guard assertions in `TestV166EG10WorkflowPermissionsAndGoToolchain`.
 - **macOS CI Runner Availability (`.github/workflows/ci.yml`):**
   - Switched the `cross-platform-test` macOS matrix entry from `macos-latest` (arm64) to the officially supported, non-deprecated `macos-26-intel` standard x64 runner to avoid arm64 capacity queue timeouts while keeping full `go test -race` coverage.
+- **GitHub Actions Dependency Bumps (Dependabot):**
+  - Updated SHA-pinned workflow actions across CI and release workflows: `actions/checkout` (`v7.0.1`), `actions/setup-go` (`v7.1.0`), `actions/upload-artifact` (`v7.0.2`), and `actions/download-artifact` (`v8.0.2`).
 - **Verification Documentation (`README.md`, `SECURITY.md`):**
-  - Added release artifact verification instructions (`sha256sum -c`, `cosign verify-blob`, `gh attestation verify`, and SPDX SBOM inspection) applying starting from the next release after `v1.7.0`.
+  - Added release artifact verification instructions (`sha256sum -c`, `cosign verify-blob`, `gh attestation verify`, and SPDX SBOM inspection) applying starting with `v1.7.1`.
 
 ## [1.7.0] - 2026-12-29
 

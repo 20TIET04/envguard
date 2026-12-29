@@ -33,11 +33,13 @@ func canonicalizeIncludeIfPath(p string) string {
 	return canonicalizeExistingSymlinks(p)
 }
 
-// canonicalizeExistingSymlinks resolves symlinks on the deepest existing
-// resolvable prefix of an absolute path p and re-attaches any trailing
-// segments (such as non-existent suffixes or broken symlinks). Empty paths,
-// relative paths, and unresolvable paths are returned unchanged/cleaned
-// without error.
+// canonicalizeExistingSymlinks walks an absolute path p left-to-right,
+// resolving symlinks on each existing segment via filepath.EvalSymlinks before
+// applying ".." (so symLink/.. resolves against the symlink target's parent
+// rather than lexically canceling symLink). Once a segment cannot be resolved
+// (non-existent, broken symlink, loop, permission error, or non-directory),
+// symlink resolution stops cleanly and the remaining trailing segments are
+// preserved. Empty and relative paths are returned unchanged.
 func canonicalizeExistingSymlinks(p string) string {
 	if p == "" || !filepath.IsAbs(p) {
 		return p
@@ -45,30 +47,85 @@ func canonicalizeExistingSymlinks(p string) string {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
 		return resolved
 	}
-	cur := filepath.Clean(p)
-	var tail []string
-	if cur == p {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cur
+
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	sep := string(filepath.Separator)
+
+	var root string
+	if vol != "" {
+		cleanVol := filepath.FromSlash(vol)
+		if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			root = cleanVol + sep
+		} else {
+			root = cleanVol
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+	} else {
+		root = sep
 	}
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+
+	var segments []string
+	for i := 0; i < len(rest); {
+		for i < len(rest) && os.IsPathSeparator(rest[i]) {
+			i++
+		}
+		start := i
+		for i < len(rest) && !os.IsPathSeparator(rest[i]) {
+			i++
+		}
+		if i > start {
+			segments = append(segments, rest[start:i])
+		}
+	}
+
+	cur := root
+	if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+		cur = resolved
+	}
+
+	appendRemaining := func(base string, rem []string) string {
+		out := base
+		for _, seg := range rem {
+			if seg == "." {
+				continue
 			}
-			return resolved
+			out = joinPathSegmentRaw(out, seg)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(p)
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+		return out
 	}
+
+	for idx, seg := range segments {
+		switch seg {
+		case ".":
+			continue
+		case "..":
+			if info, err := os.Stat(cur); err == nil && !info.IsDir() {
+				return appendRemaining(cur, segments[idx:])
+			}
+			cur = filepath.Dir(cur)
+			if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+				cur = resolved
+			}
+		default:
+			candidate := joinPathSegmentRaw(cur, seg)
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err != nil || resolved == "" {
+				return appendRemaining(cur, segments[idx:])
+			}
+			cur = resolved
+		}
+	}
+	return cur
+}
+
+func joinPathSegmentRaw(base, seg string) string {
+	if base == "" {
+		return seg
+	}
+	if os.IsPathSeparator(base[len(base)-1]) {
+		return base + seg
+	}
+	return base + string(filepath.Separator) + seg
 }
 
 func canonicalizeExistingPrefix(p string, canon func(string) string) string {

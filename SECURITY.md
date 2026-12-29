@@ -28,7 +28,7 @@ We aim to acknowledge reports within 72 hours and ship a fix as promptly as poss
 
 ## Verifying Release Artifacts
 
-Starting with the **next release after `v1.7.0`**, every GitHub Release published by `.github/workflows/release.yml` includes SHA-256 checksums (`checksums.txt`), a keyless Sigstore Cosign bundle (`checksums.txt.sigstore.json`), an SPDX JSON SBOM (`envguard_<tag>_sbom.spdx.json`), and GitHub Artifact Attestations.
+Starting with **`v1.7.1`**, every GitHub Release published by `.github/workflows/release.yml` includes SHA-256 checksums (`checksums.txt`), a keyless Sigstore Cosign bundle (`checksums.txt.sigstore.json`), an SPDX JSON SBOM (`envguard_<tag>_sbom.spdx.json`), and GitHub Artifact Attestations.
 
 - **Checksums:** Verify downloaded archives and the SBOM against `checksums.txt`:
 
