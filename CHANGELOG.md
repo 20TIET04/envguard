@@ -4,6 +4,20 @@ All notable changes to `envguard` are documented in this file.
 
 ## [Unreleased]
 
+### Performance, Batching & Bounded Concurrency (`v1.7.0` Batch 2)
+- **Batched `git cat-file` for `--staged` (`internal/gitutil`, `internal/scanner`):**
+  - Added `gitutil.StagedEntries` (`git diff --cached --raw --no-abbrev ... -z`) and deadlock-free `gitutil.CheckObjectsBatch` (`git cat-file --batch-check` with concurrent stdin writing, `limitedBuffer` stderr cap, and early-abort child termination on protocol/read errors).
+  - Replaced per-file `StagedFileSize`/`StagedFileContent`/`StagedFileSample` subprocesses in `ScanStagedWithOptions` with a single `CheckObjectsBatch` metadata pass followed by a single `ReadBlobsBatch` (`git cat-file --batch`) stream, deduplicating shared staged blob SHAs and reading only a `4096`-byte sample for `>5 MiB` blobs without buffering full contents in Go memory.
+  - Tightened `ReadBlobsBatch` to validate specs against control characters, verify `blob` object types, and assert exact `'\n'` record terminators.
+- **Single-Pass Directory Walk, Deduplicated Git/File Reads & Explicit Env Flag Checks (`internal/scanner`):**
+  - Consolidated `ScanDirWithOptions` into a single `filepath.WalkDir` traversal inside `os.OpenRoot`, deduplicating `IsGitRepo`, `IgnoredFiles`, `TrackedFiles`, and `IgnoredFilesNoIndex` queries to execute once per scan.
+  - Added a per-scan `gitignoreCache` so nested `.gitignore` files are parsed once per directory during non-Git scans, shared single file reads across secret scanning, `HYGIENE-DEBUG-ENABLED`, and `HYGIENE-ENV-DRIFT`, precompiled `DefaultRules()` regexes once, and replaced the implicit `checkEnvFlags = false` coupling with explicit per-file tracking.
+- **Thread-Safe Per-Scan `WarnWriter` & Bounded Worker Pools (`internal/scanner`, `cmd`):**
+  - Added `WarnWriter io.Writer` and `Workers int` (`0` = auto `min(runtime.GOMAXPROCS(0), 8)`, `1` = serial, `< 0` rejected, `> 32` clamped to `32`) to `ScanOptions` and `HistoryOptions`, serialized warnings per line via a mutex-guarded `warnSink` (retaining `WarningWriter` only as a mutex-guarded legacy fallback when `WarnWriter == nil`), and wired `cmd/scan.go` to pass `cmd.ErrOrStderr()`.
+  - Applied unbuffered bounded worker pools across `dir`, `--staged`, and `--history` scans with deterministic `sortFindings` ordering so parallel and serial runs produce identical findings, SARIF output, `partialFingerprints`, baselines, and exit codes under `-race`.
+- **Benchmarks (`internal/scanner/bench_test.go`):**
+  - Added reproducible benchmarks for `ScanDirWithOptions`, `ScanStagedWithOptions` (100 and 500 staged files), and `scanFileContentWithRules` (minified line and NUL-padded secondary pass).
+
 ### Security Fixes & Hardening (`v1.7.0` Batch 1)
 - **Source/Code/Markup `*.env.<code_ext>` Classification & Lexer Routing (`RT5-01`):**
   - Extracted dotenv/direnv filename classification policy (`isDotEnvFamilyFileName`, `isEnvrcFileName`, `isEnvOrEnvrcFileName`, `isNonEnvCodeExtension`) into `internal/scanner/env_paths.go`.

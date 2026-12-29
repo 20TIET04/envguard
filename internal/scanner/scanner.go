@@ -9,9 +9,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -42,10 +46,49 @@ func shouldSkipWalkDir(name string, isGitRepo bool) bool {
 	return false
 }
 
-const maxFileSizeBytes = 5 << 20
+const (
+	maxFileSizeBytes      = 5 << 20
+	defaultMaxScanWorkers = 8
+	maxScanWorkers        = 32
+)
 
-// WarningWriter receives non-fatal scan warnings (such as skipped oversized files).
+// WarningWriter is the legacy fallback writer used when ScanOptions.WarnWriter
+// or HistoryOptions.WarnWriter is nil (defaults to os.Stderr). New callers
+// should set ScanOptions.WarnWriter or HistoryOptions.WarnWriter directly so
+// concurrent scans never share mutable global state.
 var WarningWriter io.Writer = os.Stderr
+
+var legacyWarningMu sync.Mutex
+
+// warnSink serializes per-line warning writes so parallel workers never
+// interleave output or race on an underlying io.Writer.
+type warnSink struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func newWarnSink(w io.Writer) *warnSink {
+	if w != nil {
+		return &warnSink{mu: &sync.Mutex{}, w: w}
+	}
+	legacyWarningMu.Lock()
+	fallback := WarningWriter
+	legacyWarningMu.Unlock()
+	if fallback == nil {
+		return &warnSink{}
+	}
+	return &warnSink{mu: &legacyWarningMu, w: fallback}
+}
+
+func (s *warnSink) warnf(format string, args ...any) {
+	if s == nil || s.w == nil {
+		return
+	}
+	msg := "warning: " + sanitize.TerminalText(fmt.Sprintf(format, args...)) + "\n"
+	s.mu.Lock()
+	_, _ = io.WriteString(s.w, msg)
+	s.mu.Unlock()
+}
 
 var (
 	ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
@@ -54,19 +97,87 @@ var (
 
 type ScanOptions struct {
 	NoIgnore bool
+	// WarnWriter receives non-fatal scan warnings. When nil, falls back to
+	// the deprecated package-level WarningWriter (default os.Stderr).
+	WarnWriter io.Writer
+	// Workers controls bounded scanning concurrency:
+	//   0 = auto default min(runtime.GOMAXPROCS(0), 8)
+	//   1 = serial execution
+	//  >0 = bounded worker count (clamped to maxScanWorkers = 32)
+	//  <0 = invalid (returns an error)
+	Workers int
+}
+
+func resolveWorkerCount(requested int) (int, error) {
+	if requested < 0 {
+		return 0, fmt.Errorf("invalid workers count %d: must be >= 0", requested)
+	}
+	if requested == 0 {
+		n := runtime.GOMAXPROCS(0)
+		if n < 1 {
+			n = 1
+		}
+		if n > defaultMaxScanWorkers {
+			n = defaultMaxScanWorkers
+		}
+		return n, nil
+	}
+	if requested > maxScanWorkers {
+		return maxScanWorkers, nil
+	}
+	return requested, nil
+}
+
+// sortFindings applies a strict deterministic total order across all Finding
+// fields so parallel and serial scans emit identical stdout, JSON, SARIF,
+// partialFingerprints, and baseline results.
+func sortFindings(findings []Finding) {
+	if len(findings) <= 1 {
+		return
+	}
+	sort.Slice(findings, func(i, j int) bool {
+		a, b := findings[i], findings[j]
+		aFile, bFile := filepath.ToSlash(a.File), filepath.ToSlash(b.File)
+		if aFile != bFile {
+			return aFile < bFile
+		}
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.RuleID != b.RuleID {
+			return a.RuleID < b.RuleID
+		}
+		aRank, bRank := SeverityRank(a.Severity), SeverityRank(b.Severity)
+		if aRank != bRank {
+			return aRank > bRank
+		}
+		if a.Severity != b.Severity {
+			return a.Severity < b.Severity
+		}
+		if a.Commit != b.Commit {
+			return a.Commit < b.Commit
+		}
+		if a.Match != b.Match {
+			return a.Match < b.Match
+		}
+		if a.secretHash != b.secretHash {
+			return a.secretHash < b.secretHash
+		}
+		if a.Description != b.Description {
+			return a.Description < b.Description
+		}
+		return a.FixHint < b.FixHint
+	})
 }
 
 type fileEntry struct {
 	fullPath string
 	relPath  string
+	relSlash string
 	size     int64
-}
-
-func warnf(format string, args ...any) {
-	if WarningWriter != nil {
-		msg := fmt.Sprintf(format, args...)
-		fmt.Fprintf(WarningWriter, "warning: %s\n", sanitize.TerminalText(msg))
-	}
 }
 
 var (
@@ -124,13 +235,38 @@ func oversizedFileFinding(relPath string, size int64) Finding {
 }
 
 func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts ScanOptions, checkEnvFlags bool) ([]Finding, error) {
-	text, skip := prepareTextContentForPath(content, relPath)
+	findings, _, _, err := scanFileContentInternal(content, relPath, rules, opts, checkEnvFlags, newWarnSink(opts.WarnWriter), false)
+	return findings, err
+}
+
+func scanFileContentInternal(
+	content []byte,
+	relPath string,
+	rules []Rule,
+	opts ScanOptions,
+	checkEnvFlags bool,
+	sink *warnSink,
+	wantEnvKeys bool,
+) ([]Finding, map[string]bool, bool, error) {
+	text, skip := prepareTextContentForPathWithWarn(content, relPath, sink)
 	if skip {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 
 	var findings []Finding
 	var scanErrs []error
+	var envKeys map[string]bool
+	var envKeysOK bool
+
+	if wantEnvKeys {
+		parsedKeys, keyErr := parseEnvKeysFromText(text)
+		if keyErr != nil {
+			scanErrs = append(scanErrs, fmt.Errorf("failed to parse %s for env drift check: %w", relPath, keyErr))
+		} else {
+			envKeys = parsedKeys
+			envKeysOK = true
+		}
+	}
 
 	if checkEnvFlags && IsSensitiveEnvFile(relPath) {
 		envFindings, envErr := checkUnsafeEnvFlagsReaderWithOptions(bytes.NewReader(text), relPath, opts)
@@ -140,7 +276,7 @@ func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts
 		}
 	}
 	if IsDockerComposeFile(relPath) {
-		dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(text), relPath, opts)
+		dcFindings, dcErr := checkDockerComposeReaderWithSink(bytes.NewReader(text), relPath, opts, sink)
 		findings = append(findings, dcFindings...)
 		if dcErr != nil {
 			scanErrs = append(scanErrs, dcErr)
@@ -182,7 +318,7 @@ func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts
 				}
 			}
 			if IsDockerComposeFile(relPath) {
-				dcFindings, dcErr := CheckDockerComposeReaderWithOptions(bytes.NewReader(textNoNUL), relPath, opts)
+				dcFindings, dcErr := checkDockerComposeReaderWithSink(bytes.NewReader(textNoNUL), relPath, opts, sink)
 				for _, f := range dcFindings {
 					k := findingKey{ruleID: f.RuleID, line: f.Line, match: f.Match}
 					if !seen[k] {
@@ -208,14 +344,39 @@ func scanFileContentWithRules(content []byte, relPath string, rules []Rule, opts
 		}
 	}
 
-	return findings, errors.Join(scanErrs...)
+	return findings, envKeys, envKeysOK, errors.Join(scanErrs...)
 }
 
 func ScanDir(root string) ([]Finding, error) {
 	return ScanDirWithOptions(root, ScanOptions{})
 }
 
+type envKeyScanResult struct {
+	keys   map[string]bool
+	skip   bool
+	failed bool
+}
+
+type dirDriftPair struct {
+	envRel      string
+	relDir      string
+	exampleFile string
+	exampleRel  string
+}
+
+type dirScanJob struct {
+	entry         fileEntry
+	checkEnvFlags bool
+	wantEnvKeys   bool
+}
+
 func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
+	workers, err := resolveWorkerCount(opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	sink := newWarnSink(opts.WarnWriter)
+
 	rootInfo, err := rejectSymlinkTarget(root, false)
 	if err != nil {
 		return nil, err
@@ -239,20 +400,22 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			if shouldSkipOversizedBinary(displayName, sample) {
 				return nil, nil
 			}
-			warnf("skipping %s (%d bytes exceeds %d byte limit)", displayName, rootInfo.Size(), maxFileSizeBytes)
+			sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", displayName, rootInfo.Size(), maxFileSizeBytes)
 			return []Finding{oversizedFileFinding(displayName, rootInfo.Size())}, nil
 		}
 
 		content, readErr := readRegularFileLimited(cleanRoot, maxFileSizeBytes)
 		if readErr != nil {
 			if errors.Is(readErr, errFileTooLarge) {
-				warnf("skipping %s (exceeds %d byte limit)", displayName, maxFileSizeBytes)
+				sink.warnf("skipping %s (exceeds %d byte limit)", displayName, maxFileSizeBytes)
 				return []Finding{oversizedFileFinding(displayName, rootInfo.Size())}, nil
 			}
 			return nil, fmt.Errorf("failed to read %s: %w", displayName, readErr)
 		}
 
-		return scanFileContentWithRules(content, displayName, rules, opts, IsSensitiveEnvFile(displayName))
+		findings, _, _, scanErr := scanFileContentInternal(content, displayName, rules, opts, IsSensitiveEnvFile(displayName), sink, false)
+		sortFindings(findings)
+		return findings, scanErr
 	}
 
 	if err := rejectSymlinkDotGit(cleanRoot); err != nil {
@@ -271,12 +434,13 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
 		var mErr error
-		matcher, mErr = LoadIgnoreMatcherInRoot(rootFS, cleanRoot)
+		matcher, mErr = loadIgnoreMatcherInRootWithWarn(rootFS, cleanRoot, sink)
 		if mErr != nil {
 			scanErrs = append(scanErrs, mErr)
 			matcher = &IgnoreMatcher{}
 		}
 	}
+
 	isRepo := gitutil.IsGitRepo(cleanRoot)
 	if isRepo {
 		if repoRoot, rErr := gitutil.RepoRoot(cleanRoot); rErr == nil {
@@ -286,16 +450,14 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 	}
 
-	hygieneFindings, hErr := checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, opts)
-	findings = append(findings, hygieneFindings...)
-	if hErr != nil {
-		scanErrs = append(scanErrs, hErr)
-	}
-
+	// Single WalkDir traversal collecting both regular scannable entries and
+	// sensitive env files (including 0-byte .env files for hygiene checks).
 	var entries []fileEntry
-	var relPaths []string
+	var envRelPaths []string
+	var gitCheckPaths []string
+	seenGitCheck := make(map[string]bool)
 
-	err = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -307,11 +469,11 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		if d.IsDir() {
-			if path != cleanRoot {
+			if p != cleanRoot {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					return filepath.SkipDir
 				}
-				if _, statErr := os.Lstat(filepath.Join(path, ".git")); statErr == nil {
+				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
 					return filepath.SkipDir
 				}
 			}
@@ -322,83 +484,306 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			return nil
 		}
 
+		relPath, err := filepath.Rel(cleanRoot, p)
+		if err != nil {
+			relPath = p
+		}
+		relSlash := filepath.ToSlash(relPath)
+
+		if IsSensitiveEnvFile(relPath) && !matcher.Match(relPath) {
+			envRelPaths = append(envRelPaths, relSlash)
+			if isRepo && !seenGitCheck[relSlash] {
+				seenGitCheck[relSlash] = true
+				gitCheckPaths = append(gitCheckPaths, relSlash)
+			}
+		}
+
 		info, err := d.Info()
 		if err != nil {
-			return fmt.Errorf("failed to stat %s: %w", path, err)
+			return fmt.Errorf("failed to stat %s: %w", p, err)
 		}
 		if info.Size() == 0 {
 			return nil
 		}
 
-		relPath, err := filepath.Rel(cleanRoot, path)
-		if err != nil {
-			relPath = path
-		}
-
 		entries = append(entries, fileEntry{
-			fullPath: path,
+			fullPath: p,
 			relPath:  relPath,
+			relSlash: relSlash,
 			size:     info.Size(),
 		})
-		relPaths = append(relPaths, relPath)
+		if isRepo && !seenGitCheck[relSlash] {
+			seenGitCheck[relSlash] = true
+			gitCheckPaths = append(gitCheckPaths, relSlash)
+		}
 		return nil
 	})
-	if err != nil {
-		scanErrs = append(scanErrs, err)
+	if walkErr != nil {
+		scanErrs = append(scanErrs, walkErr)
 	}
+
+	sort.Strings(envRelPaths)
 
 	ignored := map[string]bool{}
+	trackedMap := map[string]bool{}
+	ignoredNoIndexMap := map[string]bool{}
+	ignoredNoIndexKnown := false
+	var giCache *gitignoreCache
+
 	if isRepo {
-		var ignErr error
-		ignored, ignErr = gitutil.IgnoredFiles(cleanRoot, relPaths)
-		if ignErr != nil {
-			scanErrs = append(scanErrs, ignErr)
+		if len(gitCheckPaths) > 0 {
+			var ignErr error
+			ignored, ignErr = gitutil.IgnoredFiles(cleanRoot, gitCheckPaths)
+			if ignErr != nil {
+				scanErrs = append(scanErrs, ignErr)
+			}
 		}
+		var unignoredEnvs []string
+		for _, rel := range envRelPaths {
+			if !ignored[rel] {
+				unignoredEnvs = append(unignoredEnvs, rel)
+			}
+		}
+		if len(unignoredEnvs) > 0 {
+			if tm, tErr := gitutil.TrackedFiles(cleanRoot, unignoredEnvs); tErr != nil {
+				scanErrs = append(scanErrs, tErr)
+			} else {
+				trackedMap = tm
+			}
+			if nm, nErr := ignoredFilesNoIndex(cleanRoot, unignoredEnvs); nErr != nil {
+				scanErrs = append(scanErrs, nErr)
+			} else {
+				ignoredNoIndexMap = nm
+				ignoredNoIndexKnown = true
+			}
+		}
+	} else {
+		giCache = newGitignoreCache(rootFS, cleanRoot)
 	}
 
-	for _, e := range entries {
-		if ignored[filepath.ToSlash(e.relPath)] || matcher.Match(e.relPath) {
+	// Evaluate .env gitignore status, emit HYGIENE-ENV-NOT-IGNORED, record
+	// explicit checkEnvFlags ownership, and discover .env/.env.example drift pairs.
+	checkEnvFlagsFor := make(map[string]bool, len(envRelPaths))
+	driftNeeded := make(map[string]bool)
+	var driftPairs []dirDriftPair
+
+	for _, rel := range envRelPaths {
+		ok, lstatErr := isRegularNonSymlinkInRoot(rootFS, rel)
+		if lstatErr != nil {
+			if !os.IsNotExist(lstatErr) {
+				scanErrs = append(scanErrs, fmt.Errorf("failed to stat %s: %w", rel, lstatErr))
+			}
+			continue
+		}
+		if !ok {
 			continue
 		}
 
+		var envIgnored bool
+		if isRepo {
+			envIgnored = ignored[rel]
+		} else {
+			envIgnored = giCache.isIgnored(rel)
+		}
+
+		if !envIgnored {
+			findings = append(findings, buildEnvNotIgnoredFinding(rel, isRepo, trackedMap[rel], ignoredNoIndexKnown, ignoredNoIndexMap[rel]))
+			checkEnvFlagsFor[rel] = true
+		}
+
+		if strings.ToLower(path.Base(rel)) == ".env" {
+			relDir := path.Dir(rel)
+			exampleFile, exErr := findEnvExampleInRoot(rootFS, relDir)
+			if exErr != nil {
+				scanErrs = append(scanErrs, exErr)
+			} else if exampleFile != "" {
+				exampleRel := exampleFile
+				if relDir != "." && relDir != "" {
+					exampleRel = path.Join(relDir, exampleFile)
+				}
+				driftPairs = append(driftPairs, dirDriftPair{
+					envRel:      rel,
+					relDir:      relDir,
+					exampleFile: exampleFile,
+					exampleRel:  exampleRel,
+				})
+				driftNeeded[rel] = true
+				driftNeeded[exampleRel] = true
+			}
+		}
+	}
+
+	jobs := make([]dirScanJob, 0, len(entries))
+	dispatchedPaths := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if ignored[e.relSlash] || matcher.Match(e.relPath) {
+			continue
+		}
+		dispatchedPaths[e.relSlash] = true
+		jobs = append(jobs, dirScanJob{
+			entry:         e,
+			checkEnvFlags: checkEnvFlagsFor[e.relSlash],
+			wantEnvKeys:   driftNeeded[e.relSlash],
+		})
+	}
+
+	var mu sync.Mutex
+	envKeyResults := make(map[string]envKeyScanResult, len(driftNeeded))
+
+	processJob := func(j dirScanJob) {
+		e := j.entry
 		if e.size > maxFileSizeBytes {
 			sample, sErr := readFileSampleInRoot(rootFS, e.relPath, 4096)
 			if sErr != nil {
 				if errors.Is(sErr, errSymlinkFile) || errors.Is(sErr, errNotRegularFile) {
-					continue
+					if j.wantEnvKeys {
+						mu.Lock()
+						envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
+						mu.Unlock()
+					}
+					return
 				}
+				mu.Lock()
 				scanErrs = append(scanErrs, fmt.Errorf("failed to inspect %s: %w", e.relPath, sErr))
-				continue
+				if j.wantEnvKeys {
+					envKeyResults[e.relSlash] = envKeyScanResult{failed: true}
+				}
+				mu.Unlock()
+				return
+			}
+			if j.wantEnvKeys {
+				mu.Lock()
+				envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
+				mu.Unlock()
 			}
 			if shouldSkipOversizedBinary(e.relPath, sample) {
-				continue
+				return
 			}
-			warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			mu.Lock()
 			findings = append(findings, oversizedFileFinding(e.relPath, e.size))
-			continue
+			mu.Unlock()
+			return
 		}
 
-		content, err := readRegularFileLimitedInRoot(rootFS, e.relPath, maxFileSizeBytes)
-		if err != nil {
-			if errors.Is(err, errSymlinkFile) || errors.Is(err, errNotRegularFile) {
-				continue
+		content, readErr := readRegularFileLimitedInRoot(rootFS, e.relPath, maxFileSizeBytes)
+		if readErr != nil {
+			if errors.Is(readErr, errSymlinkFile) || errors.Is(readErr, errNotRegularFile) {
+				if j.wantEnvKeys {
+					mu.Lock()
+					envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
+					mu.Unlock()
+				}
+				return
 			}
-			if errors.Is(err, errFileTooLarge) {
-				warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+			if errors.Is(readErr, errFileTooLarge) {
+				sink.warnf("skipping %s (%d bytes exceeds %d byte limit)", e.relPath, e.size, maxFileSizeBytes)
+				mu.Lock()
 				findings = append(findings, oversizedFileFinding(e.relPath, e.size))
-				continue
+				if j.wantEnvKeys {
+					envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
+				}
+				mu.Unlock()
+				return
 			}
-			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relPath, err))
-			continue
+			mu.Lock()
+			scanErrs = append(scanErrs, fmt.Errorf("failed to read %s: %w", e.relPath, readErr))
+			if j.wantEnvKeys {
+				envKeyResults[e.relSlash] = envKeyScanResult{failed: true}
+			}
+			mu.Unlock()
+			return
 		}
 
-		fileFindings, fErr := scanFileContentWithRules(content, e.relPath, rules, opts, false)
-		findings = append(findings, fileFindings...)
-		if fErr != nil {
-			scanErrs = append(scanErrs, fErr)
+		fileFindings, envKeys, envKeysOK, fErr := scanFileContentInternal(content, e.relPath, rules, opts, j.checkEnvFlags, sink, j.wantEnvKeys)
+		if len(fileFindings) > 0 || fErr != nil || j.wantEnvKeys {
+			mu.Lock()
+			findings = append(findings, fileFindings...)
+			if fErr != nil {
+				scanErrs = append(scanErrs, fErr)
+			}
+			if j.wantEnvKeys {
+				if envKeysOK {
+					envKeyResults[e.relSlash] = envKeyScanResult{keys: envKeys}
+				} else if fErr != nil {
+					envKeyResults[e.relSlash] = envKeyScanResult{failed: true}
+				} else {
+					envKeyResults[e.relSlash] = envKeyScanResult{skip: true}
+				}
+			}
+			mu.Unlock()
 		}
 	}
 
+	if workers == 1 || len(jobs) <= 1 {
+		for _, j := range jobs {
+			processJob(j)
+		}
+	} else {
+		poolSize := workers
+		if len(jobs) < poolSize {
+			poolSize = len(jobs)
+		}
+		jobCh := make(chan dirScanJob)
+		var wg sync.WaitGroup
+		wg.Add(poolSize)
+		for i := 0; i < poolSize; i++ {
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					processJob(j)
+				}
+			}()
+		}
+		for _, j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+		wg.Wait()
+	}
+
+	// Evaluate .env vs .env.example drift reusing keys parsed during the single
+	// scan pass; only files skipped from scanning (e.g. .gitignore-d .env in a
+	// Git repo, 0-byte files, or .envguardignore-d .env.example) are read here.
+	loadDriftKeys := func(rel string) (map[string]bool, bool, error) {
+		if dispatchedPaths[rel] {
+			res := envKeyResults[rel]
+			if res.failed || res.skip {
+				return nil, false, nil
+			}
+			return res.keys, true, nil
+		}
+		keys, err := parseEnvKeysInRoot(rootFS, rel, sink)
+		if err != nil {
+			if isSkippableEnvDriftErr(err) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("failed to parse %s for env drift check: %w", rel, err)
+		}
+		return keys, true, nil
+	}
+
+	for _, dp := range driftPairs {
+		envKeys, envOK, envErr := loadDriftKeys(dp.envRel)
+		if envErr != nil {
+			scanErrs = append(scanErrs, envErr)
+			continue
+		}
+		if !envOK {
+			continue
+		}
+		exampleKeys, exOK, exErr := loadDriftKeys(dp.exampleRel)
+		if exErr != nil {
+			scanErrs = append(scanErrs, exErr)
+			continue
+		}
+		if !exOK {
+			continue
+		}
+		findings = append(findings, buildEnvDriftFinding(dp.relDir, dp.exampleFile, envKeys, exampleKeys)...)
+	}
+
+	sortFindings(findings)
 	return findings, errors.Join(scanErrs...)
 }
 
@@ -406,9 +791,25 @@ func ScanStaged(dir string) ([]Finding, error) {
 	return ScanStagedWithOptions(dir, ScanOptions{})
 }
 
+type stagedTarget struct {
+	relPath        string
+	isSensitiveEnv bool
+}
+
+type stagedBlobJob struct {
+	content []byte
+	targets []stagedTarget
+}
+
 // ScanStagedWithOptions scans only content currently staged in the Git index,
 // decoupled from unstaged working-directory files.
 func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
+	workers, err := resolveWorkerCount(opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	sink := newWarnSink(opts.WarnWriter)
+
 	if _, err := rejectSymlinkTarget(dir, false); err != nil {
 		return nil, err
 	}
@@ -424,7 +825,7 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 		return nil, err
 	}
 
-	files, err := gitutil.StagedFiles(repoRoot)
+	entries, err := gitutil.StagedEntries(repoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +842,11 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 	var findings []Finding
 	var scanErrs []error
 
-	for _, relPath := range files {
+	targetsBySHA := make(map[string][]stagedTarget, len(entries))
+	uniqueSHAs := make([]string, 0, len(entries))
+
+	for _, entry := range entries {
+		relPath := entry.Path
 		if matcher.Match(relPath) {
 			continue
 		}
@@ -459,44 +864,136 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 			})
 		}
 
-		size, err := gitutil.StagedFileSize(repoRoot, relPath)
-		if err != nil {
-			scanErrs = append(scanErrs, err)
+		if entry.BlobSHA == "" || strings.Trim(entry.BlobSHA, "0") == "" {
+			scanErrs = append(scanErrs, fmt.Errorf("missing staged blob SHA for %s", relPath))
 			continue
 		}
-		if size == 0 {
+		if _, seen := targetsBySHA[entry.BlobSHA]; !seen {
+			uniqueSHAs = append(uniqueSHAs, entry.BlobSHA)
+		}
+		targetsBySHA[entry.BlobSHA] = append(targetsBySHA[entry.BlobSHA], stagedTarget{
+			relPath:        relPath,
+			isSensitiveEnv: isSensitiveEnv,
+		})
+	}
+
+	if len(uniqueSHAs) == 0 {
+		sortFindings(findings)
+		return findings, errors.Join(scanErrs...)
+	}
+
+	// Single batched metadata check (`git cat-file --batch-check`) to verify
+	// object types and skip 0-byte blobs before streaming blob contents.
+	metaInfos, checkErr := gitutil.CheckObjectsBatch(repoRoot, uniqueSHAs)
+	if checkErr != nil {
+		scanErrs = append(scanErrs, checkErr)
+	}
+
+	readSHAs := make([]string, 0, len(metaInfos))
+	for _, info := range metaInfos {
+		if info.Missing || info.Spec == "" {
 			continue
 		}
-		if size > maxFileSizeBytes {
-			sample, err := gitutil.StagedFileSample(repoRoot, relPath, 4096)
-			if err != nil {
-				scanErrs = append(scanErrs, err)
-				continue
-			}
-			if shouldSkipOversizedBinary(relPath, sample) {
-				continue
-			}
-			warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", relPath, size, maxFileSizeBytes)
-			findings = append(findings, oversizedFileFinding(relPath, size))
+		if info.Type != "blob" {
+			scanErrs = append(scanErrs, fmt.Errorf("unexpected staged git object type %q for %s", info.Type, info.Spec))
 			continue
+		}
+		if info.Size == 0 {
+			continue
+		}
+		readSHAs = append(readSHAs, info.Spec)
+	}
+
+	if len(readSHAs) > 0 {
+		var mu sync.Mutex
+		processBlob := func(j stagedBlobJob) {
+			var localFindings []Finding
+			var localErrs []error
+			for _, t := range j.targets {
+				tf, _, _, fErr := scanFileContentInternal(j.content, t.relPath, rules, opts, t.isSensitiveEnv, sink, false)
+				localFindings = append(localFindings, tf...)
+				if fErr != nil {
+					localErrs = append(localErrs, fErr)
+				}
+			}
+			if len(localFindings) > 0 || len(localErrs) > 0 {
+				mu.Lock()
+				findings = append(findings, localFindings...)
+				scanErrs = append(scanErrs, localErrs...)
+				mu.Unlock()
+			}
 		}
 
-		content, err := gitutil.StagedFileContent(repoRoot, relPath)
-		if err != nil {
-			scanErrs = append(scanErrs, err)
-			continue
-		}
-		if len(content) == 0 {
-			continue
+		usePool := workers > 1 && len(readSHAs) > 1
+		var jobCh chan stagedBlobJob
+		var wg sync.WaitGroup
+		if usePool {
+			poolSize := workers
+			if len(readSHAs) < poolSize {
+				poolSize = len(readSHAs)
+			}
+			jobCh = make(chan stagedBlobJob)
+			wg.Add(poolSize)
+			for i := 0; i < poolSize; i++ {
+				go func() {
+					defer wg.Done()
+					for j := range jobCh {
+						processBlob(j)
+					}
+				}()
+			}
 		}
 
-		fileFindings, fErr := scanFileContentWithRules(content, relPath, rules, opts, isSensitiveEnv)
-		findings = append(findings, fileFindings...)
-		if fErr != nil {
-			scanErrs = append(scanErrs, fErr)
+		batchErr := gitutil.ReadBlobsBatch(repoRoot, readSHAs, func(sha string, size int64, r io.Reader) error {
+			targets := targetsBySHA[sha]
+			if size == 0 || len(targets) == 0 {
+				return nil
+			}
+			if size > maxFileSizeBytes {
+				sample := make([]byte, 4096)
+				n, readErr := io.ReadFull(r, sample)
+				if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					return fmt.Errorf("failed to sample staged file %s: %w", targets[0].relPath, readErr)
+				}
+				var oversizedFindings []Finding
+				for _, t := range targets {
+					if shouldSkipOversizedBinary(t.relPath, sample[:n]) {
+						continue
+					}
+					sink.warnf("skipping staged file %s (%d bytes exceeds %d byte limit)", t.relPath, size, maxFileSizeBytes)
+					oversizedFindings = append(oversizedFindings, oversizedFileFinding(t.relPath, size))
+				}
+				if len(oversizedFindings) > 0 {
+					mu.Lock()
+					findings = append(findings, oversizedFindings...)
+					mu.Unlock()
+				}
+				return nil
+			}
+
+			content := make([]byte, size)
+			if _, readErr := io.ReadFull(r, content); readErr != nil {
+				return fmt.Errorf("failed to read staged file %s: %w", targets[0].relPath, readErr)
+			}
+			job := stagedBlobJob{content: content, targets: targets}
+			if usePool {
+				jobCh <- job
+			} else {
+				processBlob(job)
+			}
+			return nil
+		})
+
+		if usePool {
+			close(jobCh)
+			wg.Wait()
+		}
+		if batchErr != nil {
+			scanErrs = append(scanErrs, batchErr)
 		}
 	}
 
+	sortFindings(findings)
 	return findings, errors.Join(scanErrs...)
 }
 
@@ -1207,6 +1704,10 @@ func prepareTextContentForPathSilent(data []byte, relPath string) ([]byte, bool)
 }
 
 func prepareTextContentForPath(data []byte, relPath string) ([]byte, bool) {
+	return prepareTextContentForPathWithWarn(data, relPath, newWarnSink(nil))
+}
+
+func prepareTextContentForPathWithWarn(data []byte, relPath string, sink *warnSink) ([]byte, bool) {
 	text, isBin := prepareTextContent(data)
 	if !isBin {
 		return text, false
@@ -1214,7 +1715,7 @@ func prepareTextContentForPath(data []byte, relPath string) ([]byte, bool) {
 	if !isTextExtensionPath(relPath) && !hasShebangPrefix(data) {
 		return nil, true
 	}
-	warnf("binary/NUL bytes detected in text-extension file %s; scanning extracted printable text", relPath)
+	sink.warnf("binary/NUL bytes detected in text-extension file %s; scanning extracted printable text", relPath)
 	return extractPrintableText(data), false
 }
 

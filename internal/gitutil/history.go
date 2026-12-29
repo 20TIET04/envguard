@@ -199,6 +199,11 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 	if len(shas) == 0 {
 		return nil
 	}
+	for _, sha := range shas {
+		if err := validateBatchSpec(sha); err != nil {
+			return err
+		}
+	}
 
 	cmd := gitCommand(repoRoot, "cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
@@ -254,13 +259,17 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 			readErr = fmt.Errorf("unexpected cat-file header: %q", strings.TrimSpace(header))
 			break
 		}
-		if fields[1] == "missing" {
+		if len(fields) == 2 && fields[1] == "missing" {
 			cbErrs = append(cbErrs, fmt.Errorf("missing git blob %s", fields[0]))
 			completed++
 			continue
 		}
-		if len(fields) < 3 {
+		if len(fields) != 3 {
 			readErr = fmt.Errorf("malformed cat-file header: %q", strings.TrimSpace(header))
+			break
+		}
+		if fields[1] != "blob" {
+			readErr = fmt.Errorf("unexpected git object type %q for %s", fields[1], fields[0])
 			break
 		}
 		size, err := strconv.ParseInt(fields[2], 10, 64)
@@ -279,8 +288,13 @@ func ReadBlobsBatch(repoRoot string, shas []string, onBlob func(sha string, size
 				break
 			}
 		}
-		if _, err := br.ReadByte(); err != nil {
+		term, err := br.ReadByte()
+		if err != nil {
 			readErr = fmt.Errorf("failed reading blob terminator for %s: %w", fields[0], err)
+			break
+		}
+		if term != '\n' {
+			readErr = fmt.Errorf("unexpected blob terminator byte %q for %s", term, fields[0])
 			break
 		}
 		completed++

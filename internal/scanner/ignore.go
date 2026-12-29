@@ -23,13 +23,13 @@ type IgnoreMatcher struct {
 	patterns []string
 }
 
-func loadIgnoreData(data []byte, readErr error, ignorePath string) (*IgnoreMatcher, error) {
+func loadIgnoreDataWithWarn(data []byte, readErr error, ignorePath string, sink *warnSink) (*IgnoreMatcher, error) {
 	if readErr != nil {
 		if os.IsNotExist(readErr) || errors.Is(readErr, errSymlinkFile) {
 			return &IgnoreMatcher{}, nil
 		}
 		if errors.Is(readErr, errFileTooLarge) {
-			warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
+			sink.warnf("ignoring %s (exceeds %d byte limit)", ignorePath, maxFileSizeBytes)
 			return &IgnoreMatcher{}, nil
 		}
 		return nil, fmt.Errorf("failed to load %s: %w", ignorePath, readErr)
@@ -38,15 +38,23 @@ func loadIgnoreData(data []byte, readErr error, ignorePath string) (*IgnoreMatch
 }
 
 func LoadIgnoreMatcher(root string) (*IgnoreMatcher, error) {
+	return loadIgnoreMatcherWithWarn(root, newWarnSink(nil))
+}
+
+func loadIgnoreMatcherWithWarn(root string, sink *warnSink) (*IgnoreMatcher, error) {
 	ignorePath := filepath.Join(root, ".envguardignore")
 	data, err := readRegularFileLimited(ignorePath, maxFileSizeBytes)
-	return loadIgnoreData(data, err, ignorePath)
+	return loadIgnoreDataWithWarn(data, err, ignorePath, sink)
 }
 
 func LoadIgnoreMatcherInRoot(rootFS *os.Root, displayRoot string) (*IgnoreMatcher, error) {
+	return loadIgnoreMatcherInRootWithWarn(rootFS, displayRoot, newWarnSink(nil))
+}
+
+func loadIgnoreMatcherInRootWithWarn(rootFS *os.Root, displayRoot string, sink *warnSink) (*IgnoreMatcher, error) {
 	ignorePath := filepath.Join(displayRoot, ".envguardignore")
 	data, err := readRegularFileLimitedInRoot(rootFS, ".envguardignore", maxFileSizeBytes)
-	return loadIgnoreData(data, err, ignorePath)
+	return loadIgnoreDataWithWarn(data, err, ignorePath, sink)
 }
 
 func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {

@@ -1,6 +1,7 @@
 package gitutil
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -192,9 +193,16 @@ func GlobalHooksPath(dir string) (string, bool) {
 	return "", false
 }
 
-// StagedFiles lists staged file paths (A, C, M, R, T), explicitly skipping git submodules (mode 160000).
-func StagedFiles(repoRoot string) ([]string, error) {
-	cmd := gitCommand(repoRoot, "diff", "--cached", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRT", "-z")
+// StagedEntry describes a staged file path and its Git index blob SHA.
+type StagedEntry struct {
+	Path    string
+	BlobSHA string
+}
+
+// StagedEntries lists staged files (A, C, M, R, T) along with their full Git
+// blob SHAs, explicitly skipping git submodules (mode 160000).
+func StagedEntries(repoRoot string) ([]StagedEntry, error) {
+	cmd := gitCommand(repoRoot, "diff", "--cached", "--raw", "--no-renames", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRT", "-z")
 	var stdout bytes.Buffer
 	stderr := newStderrBuffer()
 	cmd.Stdout = &stdout
@@ -204,7 +212,7 @@ func StagedFiles(repoRoot string) ([]string, error) {
 	}
 
 	tokens := bytes.Split(stdout.Bytes(), []byte{0})
-	var files []string
+	var entries []StagedEntry
 	for i := 0; i < len(tokens); {
 		meta := string(tokens[i])
 		if meta == "" {
@@ -217,6 +225,7 @@ func StagedFiles(repoRoot string) ([]string, error) {
 			continue
 		}
 		dstMode := fields[1]
+		dstSHA := fields[3]
 		status := fields[4]
 
 		var filePath string
@@ -239,10 +248,165 @@ func StagedFiles(repoRoot string) ([]string, error) {
 			continue
 		}
 		if filePath != "" {
-			files = append(files, filePath)
+			entries = append(entries, StagedEntry{
+				Path:    filePath,
+				BlobSHA: dstSHA,
+			})
 		}
 	}
+	return entries, nil
+}
+
+// StagedFiles lists staged file paths (A, C, M, R, T), explicitly skipping git submodules (mode 160000).
+func StagedFiles(repoRoot string) ([]string, error) {
+	entries, err := StagedEntries(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(entries))
+	for _, e := range entries {
+		files = append(files, e.Path)
+	}
 	return files, nil
+}
+
+// BatchObjectInfo describes metadata returned by `git cat-file --batch-check`.
+type BatchObjectInfo struct {
+	Spec    string
+	SHA     string
+	Type    string
+	Size    int64
+	Missing bool
+}
+
+func validateBatchSpec(spec string) error {
+	if spec == "" {
+		return fmt.Errorf("empty git object spec")
+	}
+	if strings.ContainsAny(spec, "\r\n\x00") {
+		return fmt.Errorf("invalid control character in git object spec %q", spec)
+	}
+	return nil
+}
+
+// CheckObjectsBatch inspects the type and uncompressed size of each requested
+// Git object spec (blob SHA or :0:<path>) using a single `git cat-file --batch-check`
+// subprocess with concurrent stdin writing and fail-closed early-abort cleanup.
+func CheckObjectsBatch(repoRoot string, specs []string) ([]BatchObjectInfo, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	for _, spec := range specs {
+		if err := validateBatchSpec(spec); err != nil {
+			return nil, err
+		}
+	}
+
+	cmd := gitCommand(repoRoot, "cat-file", "--batch-check")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open cat-file --batch-check stdin: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("failed to open cat-file --batch-check stdout: %w", err)
+	}
+	stderr := newStderrBuffer()
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("failed to start git cat-file --batch-check: %w", err)
+	}
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		bw := bufio.NewWriter(stdin)
+		for _, spec := range specs {
+			if _, err := bw.WriteString(spec + "\n"); err != nil {
+				_ = stdin.Close()
+				writeErrCh <- err
+				return
+			}
+		}
+		flushErr := bw.Flush()
+		closeErr := stdin.Close()
+		if flushErr != nil {
+			writeErrCh <- flushErr
+			return
+		}
+		writeErrCh <- closeErr
+	}()
+
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	results := make([]BatchObjectInfo, len(specs))
+	var objErrs []error
+	var readErr error
+	completed := 0
+
+	for i, spec := range specs {
+		header, err := br.ReadString('\n')
+		if err != nil {
+			readErr = fmt.Errorf("failed reading cat-file --batch-check header for %s: %w", spec, err)
+			break
+		}
+		trimmed := strings.TrimRight(header, "\r\n")
+		if trimmed == spec+" missing" {
+			results[i] = BatchObjectInfo{Spec: spec, Missing: true}
+			objErrs = append(objErrs, fmt.Errorf("missing git object %s", spec))
+			completed++
+			continue
+		}
+		if trimmed == spec+" ambiguous" {
+			results[i] = BatchObjectInfo{Spec: spec, Missing: true}
+			objErrs = append(objErrs, fmt.Errorf("ambiguous git object %s", spec))
+			completed++
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) != 3 {
+			readErr = fmt.Errorf("unexpected cat-file --batch-check header for %s: %q", spec, trimmed)
+			break
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size < 0 {
+			readErr = fmt.Errorf("invalid object size in cat-file --batch-check header %q", trimmed)
+			break
+		}
+		results[i] = BatchObjectInfo{
+			Spec: spec,
+			SHA:  fields[0],
+			Type: fields[1],
+			Size: size,
+		}
+		completed++
+	}
+
+	earlyAbort := readErr != nil || completed < len(specs)
+	if earlyAbort {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+
+	writeErr := <-writeErrCh
+	waitErr := cmd.Wait()
+
+	var allErrs []error
+	allErrs = append(allErrs, objErrs...)
+	if readErr != nil {
+		allErrs = append(allErrs, readErr)
+	}
+	if !earlyAbort && writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+		allErrs = append(allErrs, fmt.Errorf("failed writing to cat-file --batch-check: %w", writeErr))
+	}
+	if !earlyAbort && waitErr != nil {
+		allErrs = append(allErrs, fmt.Errorf("git cat-file --batch-check failed: %w (%s)", waitErr, strings.TrimSpace(stderr.String())))
+	}
+	return results, errors.Join(allErrs...)
 }
 
 const maxIndexFileSizeBytes = 5 << 20
