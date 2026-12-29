@@ -613,9 +613,21 @@ func findHeredocStarts(line string) []heredocSpec {
 			escaped = true
 			continue
 		}
-		if !inSingle && !inANSICSingle && !inDouble && ch == '$' && i+1 < len(line) && line[i+1] == '\'' {
-			inANSICSingle = true
-			i++
+		if !inSingle && !inANSICSingle && !inDouble && ch == '$' {
+			j := i
+			for j < len(line) && line[j] == '$' {
+				j++
+			}
+			if j < len(line) && line[j] == '\'' {
+				if (j-i)%2 == 1 {
+					inANSICSingle = true
+				} else {
+					inSingle = true
+				}
+				i = j
+				continue
+			}
+			i = j - 1
 			continue
 		}
 		if ch == '\'' && !inDouble {
@@ -1092,7 +1104,7 @@ var textFileExtensions = map[string]bool{
 func isTextExtensionPath(relPath string) bool {
 	base := strings.ToLower(filepath.Base(filepath.ToSlash(relPath)))
 	ext := strings.ToLower(filepath.Ext(base))
-	if isEnvOrEnvrcFileName(base) || strings.HasPrefix(base, ".env") || isDockerfileName(base, ext) || IsDockerComposeFile(relPath) {
+	if isNonEnvCodeExtension(ext) || isEnvOrEnvrcFileName(base) || strings.HasPrefix(base, ".env") || isDockerfileName(base, ext) || IsDockerComposeFile(relPath) {
 		return true
 	}
 	switch base {

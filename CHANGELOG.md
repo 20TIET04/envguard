@@ -2,6 +2,21 @@
 
 All notable changes to `envguard` are documented in this file.
 
+## [Unreleased]
+
+### Security Fixes & Hardening (`v1.7.0` Batch 1)
+- **Source/Code/Markup `*.env.<code_ext>` Classification & Lexer Routing (`RT5-01`):**
+  - Extracted dotenv/direnv filename classification policy (`isDotEnvFamilyFileName`, `isEnvrcFileName`, `isEnvOrEnvrcFileName`, `isNonEnvCodeExtension`) into `internal/scanner/env_paths.go`.
+  - Excluded explicit source, code, and markup extensions (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts`, `.go`, `.py`, `.rs`, `.java`, `.cs`, `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.rb`, `.php`, `.swift`, `.dart`, `.kt`, `.kts`, `.scala`, `.groovy`, `.zig`, `.lua`, `.sql`, `.proto`, `.html`, `.htm`, `.xhtml`, `.css`, `.scss`, `.less`, `.vue`, `.svelte`, `.md`, `.markdown`) from sensitive `.env` filename hygiene rules (`HYGIENE-STAGED-ENV-FILE`, `HYGIENE-ENV-NOT-IGNORED`, `HYGIENE-HISTORY-ENV-FILE`) while keeping `.env`, `.envrc`, `.env.*` / `*.env.*` environment and backup suffixes (`.local`, `.production`, `.bak`, `.env.sh`, `prod.env.example.local`, `secrets.env.dist.prod`), secret content scanning, NUL-padded polyglot scanning, and `>5 MiB` (`SCAN-FILE-TOO-LARGE`) enforcement active across all files.
+  - Updated `commentStylesForPath` in `internal/scanner/ignore_lexer.go` to resolve explicit language extensions (including `.ts`, `.js`, `.go`, `.sh`, etc.) before falling back to `#`-only dotenv comment handling, preventing `# envguard:ignore` smuggling inside multiline template literals and restoring legitimate `// envguard:ignore` comments in files such as `app.env.ts`.
+- **Regular-File `.git` `gitdir:` / `commondir` Validation, Linked Worktree Verification & Empty `core.hooksPath` Rejection (`RT5-02`):**
+  - Hardened `ValidateDotGit` / `rejectSymlinkDotGit` (`internal/scanner/fs_guard.go`) across `ScanDir`, `ScanStaged`, `ScanHistory`, and `envguard init` to read regular `.git` files with an 8 KiB bounded `os.OpenRoot` check (rejecting oversized, binary/NUL, or malformed files with exit code `2`), resolve relative `gitdir:` targets without pre-check `filepath.Clean` collapsing, and validate both `gitdir:` and optional `<gitdir>/commondir` targets via `rejectSymlinkTarget`.
+  - Hardened `envguard init` (`cmd/init.go`, `scanner.VerifiedWorktreeCommonDir`) so external `CommonDir` paths outside `repoRoot` are trusted without `--allow-global` only for verified linked `git worktree` checkouts (requiring `<gitdir>/gitdir` to exist as a regular non-symlink file mutually resolving back to `<repoRoot>/.git` via `os.SameFile` under `<commondir>/worktrees/<name>`). Arbitrary external `gitdir:` files (and submodule gitdirs lacking a worktree backlink) now fail closed with exit code `2` unless `--allow-global` is explicitly supplied, while symlinked paths remain rejected unconditionally.
+  - Updated `LocalHooksPath`, `GlobalHooksPath`, `EffectiveHooksPath`, `HooksDir` (`internal/gitutil/git.go`), and `envguard init` to detect and reject empty `core.hooksPath = ""` configurations with exit code `2` instead of resolving `./` to `<repoRoot>/pre-commit`.
+- **Targeted Linear Lexer Fixes for Bash `$$` PID Expansion & PHP Heredoc/Nowdoc/Backticks (`RT5-03`):**
+  - Updated `internal/scanner/ignore_lexer.go` and `findHeredocStarts` (`internal/scanner/scanner.go`) to distinguish even runs of `$` before `'` (POSIX PID expansion `$$'...'` -> non-escaping single quote) from odd runs (`$'...'`, `$$$'...'` -> ANSI-C escaping single quote).
+  - Added bounded `O(N)` PHP heredoc (`<<<EOT`, `<<<"EOT"`), nowdoc (`<<<'EOT'`), and PHP 7.3+ indented closing terminator tracking (`maxPHPHeredocLabelLen = 128`, failing closed on malformed syntax) plus multiline/escaped PHP backtick (`multilineBT`, `backtickEscape`) execution string tracking, and expanded `FuzzParseIgnoreDirectiveForLang` seeds.
+
 ## [v1.6.7] - 2026-12-28
 
 ### Security Fixes & Hardening

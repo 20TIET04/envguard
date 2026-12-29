@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 )
 
 // RawPathPrefixes splits rawPath left-to-right WITHOUT calling filepath.Clean,
@@ -146,21 +148,294 @@ func rejectSymlinkPWD() error {
 	return err
 }
 
-// rejectSymlinkDotGit rejects a directory whose .git entry is a symbolic link,
-// while preserving regular .git files used by git worktrees and submodules.
-func rejectSymlinkDotGit(dir string) error {
-	gitPath := filepath.Join(dir, ".git")
+const maxGitControlFileBytes = 8192
+
+// joinRawPath resolves target relative to baseDir WITHOUT calling filepath.Clean,
+// preserving intermediate ".." and symlink components for left-to-right os.Lstat validation.
+func joinRawPath(baseDir, target string) string {
+	target = filepath.FromSlash(target)
+	if filepath.IsAbs(target) {
+		return target
+	}
+	if baseDir == "" || baseDir == "." {
+		return target
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(baseDir, sep) || (os.PathSeparator != '/' && strings.HasSuffix(baseDir, "/")) {
+		return baseDir + target
+	}
+	return baseDir + sep + target
+}
+
+func readBoundedGitControlLine(parentCleanDir, fileName, displayPath string) (string, os.FileInfo, error) {
+	parentRoot, err := os.OpenRoot(parentCleanDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to open parent directory for %s: %w", displayPath, err)
+	}
+	defer parentRoot.Close()
+
+	info, err := parentRoot.Lstat(fileName)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to inspect %s: %w", displayPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("security error: refusing to use symlinked %s", displayPath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("security error: refusing to use non-regular %s", displayPath)
+	}
+	if info.Size() > maxGitControlFileBytes {
+		return "", nil, fmt.Errorf("security error: %s exceeds %d byte limit (%d bytes)", displayPath, maxGitControlFileBytes, info.Size())
+	}
+
+	data, err := readRegularFileLimitedInRoot(parentRoot, fileName, maxGitControlFileBytes)
+	if err != nil {
+		return "", nil, fmt.Errorf("security error: failed to read %s: %w", displayPath, err)
+	}
+	if bytes.IndexByte(data, 0x00) != -1 || !utf8.Valid(data) {
+		return "", nil, fmt.Errorf("security error: invalid or binary git control file at %s", displayPath)
+	}
+
+	line := strings.TrimSuffix(string(data), "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if strings.ContainsAny(line, "\r\n") {
+		return "", nil, fmt.Errorf("security error: invalid multiline git control file at %s", displayPath)
+	}
+	return line, info, nil
+}
+
+type dotGitInspection struct {
+	isRegularFile  bool
+	dotGitInfo     os.FileInfo
+	rawGitDir      string
+	cleanGitDir    string
+	gitDirInfo     os.FileInfo
+	hasCommonDir   bool
+	cleanCommonDir string
+	commonDirInfo  os.FileInfo
+}
+
+func validateCommondirIfPresent(rawGitDir string) (string, os.FileInfo, bool, error) {
+	cleanGitDir := filepath.Clean(rawGitDir)
+	commondirDisplay := joinRawPath(rawGitDir, "commondir")
+
+	gitRoot, err := os.OpenRoot(cleanGitDir)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("failed to open gitdir %s: %w", rawGitDir, err)
+	}
+	_, lstatErr := gitRoot.Lstat("commondir")
+	_ = gitRoot.Close()
+	if lstatErr != nil {
+		if os.IsNotExist(lstatErr) {
+			return "", nil, false, nil
+		}
+		return "", nil, false, fmt.Errorf("failed to inspect %s: %w", commondirDisplay, lstatErr)
+	}
+
+	line, _, err := readBoundedGitControlLine(cleanGitDir, "commondir", commondirDisplay)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if strings.TrimSpace(line) == "" {
+		return "", nil, false, fmt.Errorf("security error: empty commondir file at %s", commondirDisplay)
+	}
+
+	rawCommonDir := joinRawPath(rawGitDir, line)
+	commonInfo, err := rejectSymlinkTarget(rawCommonDir, false)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("invalid commondir in %s: %w", commondirDisplay, err)
+	}
+	if commonInfo == nil || !commonInfo.IsDir() {
+		return "", nil, false, fmt.Errorf("security error: commondir target %s is not a directory", rawCommonDir)
+	}
+	return filepath.Clean(rawCommonDir), commonInfo, true, nil
+}
+
+func inspectDotGitEntry(dir string) (*dotGitInspection, error) {
+	gitPath := joinRawPath(dir, ".git")
 	info, err := os.Lstat(gitPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("failed to inspect %s: %w", gitPath, err)
+		return nil, fmt.Errorf("failed to inspect %s: %w", gitPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: refusing to use symlinked .git at %s", gitPath)
+		return nil, fmt.Errorf("security error: refusing to use symlinked .git at %s", gitPath)
+	}
+	if info.IsDir() {
+		cleanCommon, commonInfo, hasCommon, err := validateCommondirIfPresent(gitPath)
+		if err != nil {
+			return nil, err
+		}
+		return &dotGitInspection{
+			isRegularFile:  false,
+			dotGitInfo:     info,
+			rawGitDir:      gitPath,
+			cleanGitDir:    filepath.Clean(gitPath),
+			gitDirInfo:     info,
+			hasCommonDir:   hasCommon,
+			cleanCommonDir: cleanCommon,
+			commonDirInfo:  commonInfo,
+		}, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("security error: refusing to use non-regular .git at %s", gitPath)
+	}
+
+	line, dotGitInfo, err := readBoundedGitControlLine(filepath.Clean(dir), ".git", gitPath)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(line, "gitdir:") {
+		return nil, fmt.Errorf("security error: invalid .git file at %s (missing gitdir: header)", gitPath)
+	}
+	rawTarget := strings.TrimLeft(line[len("gitdir:"):], " \t")
+	if rawTarget == "" {
+		return nil, fmt.Errorf("security error: empty gitdir target in %s", gitPath)
+	}
+
+	rawGitDir := joinRawPath(dir, rawTarget)
+	gitDirInfo, err := rejectSymlinkTarget(rawGitDir, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid gitdir target in %s: %w", gitPath, err)
+	}
+	if gitDirInfo == nil || !gitDirInfo.IsDir() {
+		return nil, fmt.Errorf("security error: gitdir target %s in %s is not a directory", rawGitDir, gitPath)
+	}
+
+	cleanCommon, commonInfo, hasCommon, err := validateCommondirIfPresent(rawGitDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return &dotGitInspection{
+		isRegularFile:  true,
+		dotGitInfo:     dotGitInfo,
+		rawGitDir:      rawGitDir,
+		cleanGitDir:    filepath.Clean(rawGitDir),
+		gitDirInfo:     gitDirInfo,
+		hasCommonDir:   hasCommon,
+		cleanCommonDir: cleanCommon,
+		commonDirInfo:  commonInfo,
+	}, nil
+}
+
+// rejectSymlinkDotGit rejects symlinked .git entries as well as malformed,
+// oversized, binary, or symlink-traversing regular .git gitdir/commondir files
+// in dir or its nearest git-root ancestor.
+func rejectSymlinkDotGit(dir string) error {
+	insp, err := inspectDotGitEntry(dir)
+	if err != nil {
+		return err
+	}
+	if insp != nil {
+		return nil
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	cur := filepath.Dir(absDir)
+	for {
+		insp, err := inspectDotGitEntry(cur)
+		if err != nil {
+			return err
+		}
+		if insp != nil {
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return nil
+}
+
+// ValidateDotGit validates dir against raw symlink traversal and validates any
+// .git directory or regular gitdir:/commondir file in dir or its nearest ancestor.
+func ValidateDotGit(dir string) error {
+	info, err := rejectSymlinkTarget(dir, false)
+	if err != nil {
+		return err
+	}
+	if info == nil || !info.IsDir() {
+		return nil
+	}
+	return rejectSymlinkDotGit(dir)
+}
+
+// VerifiedWorktreeCommonDir verifies that repoRoot is a genuine linked git worktree:
+//   - <repoRoot>/.git is a regular non-symlink file whose raw gitdir: and commondir
+//     traverse no symlinks;
+//   - <gitdir>/gitdir exists as a regular non-symlink file whose raw target resolves
+//     without symlinks and matches <repoRoot>/.git via os.SameFile; and
+//   - <gitdir> resides directly under <commondir>/worktrees/<name>.
+//
+// Returns ("", false, nil) when repoRoot is not a linked worktree (e.g. a normal
+// repository, submodule, or unlinked external gitdir:), or an error on tampering/symlinks.
+func VerifiedWorktreeCommonDir(repoRoot string) (string, bool, error) {
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return "", false, err
+	}
+	insp, err := inspectDotGitEntry(repoRoot)
+	if err != nil {
+		return "", false, err
+	}
+	if insp == nil || !insp.isRegularFile {
+		return "", false, nil
+	}
+
+	backlinkDisplay := joinRawPath(insp.rawGitDir, "gitdir")
+	gitRoot, err := os.OpenRoot(insp.cleanGitDir)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to open gitdir %s: %w", insp.rawGitDir, err)
+	}
+	_, lstatErr := gitRoot.Lstat("gitdir")
+	_ = gitRoot.Close()
+	if lstatErr != nil {
+		if os.IsNotExist(lstatErr) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("failed to inspect %s: %w", backlinkDisplay, lstatErr)
+	}
+
+	backlinkLine, _, err := readBoundedGitControlLine(insp.cleanGitDir, "gitdir", backlinkDisplay)
+	if err != nil {
+		return "", false, err
+	}
+	if strings.TrimSpace(backlinkLine) == "" {
+		return "", false, fmt.Errorf("security error: empty worktree gitdir backlink at %s", backlinkDisplay)
+	}
+
+	rawBacklink := joinRawPath(insp.rawGitDir, backlinkLine)
+	backlinkInfo, err := rejectSymlinkTarget(rawBacklink, false)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid worktree gitdir backlink in %s: %w", backlinkDisplay, err)
+	}
+	if backlinkInfo == nil || !backlinkInfo.Mode().IsRegular() {
+		return "", false, nil
+	}
+	if !os.SameFile(insp.dotGitInfo, backlinkInfo) {
+		return "", false, nil
+	}
+
+	if !insp.hasCommonDir || insp.commonDirInfo == nil {
+		return "", false, nil
+	}
+	worktreesDir := filepath.Dir(insp.cleanGitDir)
+	if !strings.EqualFold(filepath.Base(worktreesDir), "worktrees") {
+		return "", false, nil
+	}
+	parentCommonInfo, err := os.Lstat(filepath.Dir(worktreesDir))
+	if err != nil || !os.SameFile(parentCommonInfo, insp.commonDirInfo) {
+		return "", false, nil
+	}
+
+	return insp.cleanCommonDir, true, nil
 }
 
 // rejectSymlinkTarget inspects every raw component of target left-to-right with

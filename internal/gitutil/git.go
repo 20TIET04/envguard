@@ -107,6 +107,9 @@ func CommonDir(dir string) (string, error) {
 }
 
 func HooksDir(dir string) (string, error) {
+	if eff, hasEff := EffectiveHooksPath(dir); hasEff && eff == "" {
+		return "", fmt.Errorf("core.hooksPath is configured to an empty path")
+	}
 	cmd := gitCommand(dir, "rev-parse", "--git-path", "hooks")
 	cmd.Stderr = newStderrBuffer()
 	out, err := cmd.Output()
@@ -114,6 +117,9 @@ func HooksDir(dir string) (string, error) {
 		return "", fmt.Errorf("failed to locate git hooks directory: %w", err)
 	}
 	p := strings.TrimSpace(string(out))
+	if p == "" || strings.TrimRight(p, `/\`) == "." {
+		return "", fmt.Errorf("git hooks directory resolved to an empty or current-directory path (%q); core.hooksPath must not be empty", p)
+	}
 	if !filepath.IsAbs(p) {
 		base := dir
 		if base == "" || base == "." {
@@ -137,15 +143,26 @@ func HooksDir(dir string) (string, error) {
 	return p, nil
 }
 
+// EffectiveHooksPath returns the effective core.hooksPath across environment,
+// worktree, local, global, system, and [include]/[includeIf] scopes if configured.
+// An explicit empty setting (core.hooksPath = "") returns ("", true).
+func EffectiveHooksPath(dir string) (string, bool) {
+	cmd := gitCommand(dir, "config", "--includes", "--get", "core.hooksPath")
+	cmd.Stderr = newStderrBuffer()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
 // LocalHooksPath returns the local (or worktree-scoped) core.hooksPath if set in repository config,
-// honoring [include] and [includeIf] directives.
+// honoring [include] and [includeIf] directives. An explicit empty value returns ("", true).
 func LocalHooksPath(dir string) (string, bool) {
 	wtCmd := gitCommand(dir, "config", "--includes", "--worktree", "--get", "core.hooksPath")
 	wtCmd.Stderr = newStderrBuffer()
 	if out, err := wtCmd.Output(); err == nil {
-		if p := strings.TrimSpace(string(out)); p != "" {
-			return p, true
-		}
+		return strings.TrimSpace(string(out)), true
 	}
 	cmd := gitCommand(dir, "config", "--includes", "--local", "--get", "core.hooksPath")
 	cmd.Stderr = newStderrBuffer()
@@ -153,15 +170,11 @@ func LocalHooksPath(dir string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	p := strings.TrimSpace(string(out))
-	if p == "" {
-		return "", false
-	}
-	return p, true
+	return strings.TrimSpace(string(out)), true
 }
 
 // GlobalHooksPath returns the global or system core.hooksPath if it is active (not overridden locally),
-// honoring [include] and [includeIf] directives.
+// honoring [include] and [includeIf] directives. An explicit empty value returns ("", true).
 func GlobalHooksPath(dir string) (string, bool) {
 	if _, hasLocal := LocalHooksPath(dir); hasLocal {
 		return "", false
@@ -169,18 +182,12 @@ func GlobalHooksPath(dir string) (string, bool) {
 	globalCmd := gitCommand(dir, "config", "--includes", "--global", "--get", "core.hooksPath")
 	globalCmd.Stderr = newStderrBuffer()
 	if out, err := globalCmd.Output(); err == nil {
-		p := strings.TrimSpace(string(out))
-		if p != "" {
-			return p, true
-		}
+		return strings.TrimSpace(string(out)), true
 	}
 	systemCmd := gitCommand(dir, "config", "--includes", "--system", "--get", "core.hooksPath")
 	systemCmd.Stderr = newStderrBuffer()
 	if out, err := systemCmd.Output(); err == nil {
-		p := strings.TrimSpace(string(out))
-		if p != "" {
-			return p, true
-		}
+		return strings.TrimSpace(string(out)), true
 	}
 	return "", false
 }

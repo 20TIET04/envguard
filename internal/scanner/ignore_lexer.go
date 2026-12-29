@@ -33,6 +33,7 @@ type commentStyles struct {
 	csharpVerbatim         bool // C# @"..." / $@"..." / @$"..." verbatim strings
 	cppSyntax              bool // C/C++ digit separators 1'000 and R"delim(...)delim" raw strings
 	psHereString           bool // PowerShell @"...\n"@ and @'...\n'@ here-strings
+	phpHeredoc             bool // PHP <<<EOT, <<<"EOT" heredocs and <<<'EOT' nowdocs
 }
 
 func isDockerfileName(base, ext string) bool {
@@ -42,30 +43,6 @@ func isDockerfileName(base, ext string) bool {
 		}
 	}
 	return false
-}
-
-func isEnvrcFileName(base string) bool {
-	return base == ".envrc" || (strings.HasPrefix(base, ".envrc.") && len(base) > len(".envrc."))
-}
-
-func isDotEnvFamilyFileName(base string) bool {
-	if base == ".env" {
-		return true
-	}
-	if strings.HasPrefix(base, ".env.") && len(base) > len(".env.") {
-		return true
-	}
-	if strings.HasSuffix(base, ".env") && len(base) > len(".env") {
-		return true
-	}
-	if idx := strings.Index(base, ".env."); idx > 0 && idx+len(".env.") < len(base) && !strings.HasSuffix(base, ".") {
-		return true
-	}
-	return false
-}
-
-func isEnvOrEnvrcFileName(base string) bool {
-	return isDotEnvFamilyFileName(base) || isEnvrcFileName(base)
 }
 
 func commentStylesForPath(displayPath string) commentStyles {
@@ -88,8 +65,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 			multilineSingleQuote: true,
 		}
 	}
-	// Makefile, .env, .env.local, app.env, app.env.production, .envguardignore: '#' comments only.
-	if base == "makefile" || strings.HasPrefix(base, ".env") || isDotEnvFamilyFileName(base) {
+	if base == "makefile" || base == "gnumakefile" {
 		return commentStyles{hash: true}
 	}
 
@@ -130,7 +106,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 		return commentStyles{hash: true, singleQuoteNoEscape: true, tripleQuotes: true, tomlTriple: true}
 	case ".go":
 		return commentStyles{slashSlash: true, blockC: true, backtickQuote: true, multilineBT: true}
-	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
+	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts":
 		return commentStyles{
 			slashSlash:             true,
 			blockC:                 true,
@@ -161,8 +137,11 @@ func commentStylesForPath(displayPath string) commentStyles {
 			slashSlash:           true,
 			blockC:               true,
 			backtickQuote:        true,
+			backtickEscape:       true,
+			multilineBT:          true,
 			multilineDoubleQuote: true,
 			multilineSingleQuote: true,
+			phpHeredoc:           true,
 		}
 	case ".tf", ".tfvars", ".hcl":
 		return commentStyles{hash: true, slashSlash: true, blockC: true}
@@ -173,12 +152,19 @@ func commentStylesForPath(displayPath string) commentStyles {
 	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".vue", ".svelte", ".xhtml":
 		return commentStyles{html: true, backtickQuote: true}
 	default:
+		// .env, .env.local, app.env, app.env.production, .envguardignore: '#' comments only.
+		if strings.HasPrefix(base, ".env") || isDotEnvFamilyFileName(base) {
+			return commentStyles{hash: true}
+		}
 		// Generic text files: allow common comment forms, never POSIX "--".
 		return commentStyles{hash: true, slashSlash: true, blockC: true, html: true, backtickQuote: true, backtickEscape: true}
 	}
 }
 
-const maxTemplateNestingDepth = 32
+const (
+	maxTemplateNestingDepth = 32
+	maxPHPHeredocLabelLen   = 128
+)
 
 type activeQuoteKind uint8
 
@@ -198,6 +184,7 @@ type multilineLexerState struct {
 	inBlockComment   bool
 	inPSBlockComment bool
 	psHereQuote      byte
+	phpHeredocLabel  string
 	tripleQuote      string
 	inBacktick       bool
 	inRustRaw        bool
@@ -212,6 +199,7 @@ type multilineLexerState struct {
 
 func (s *multilineLexerState) inStringAtLineStart() bool {
 	if s.psHereQuote != 0 ||
+		s.phpHeredocLabel != "" ||
 		s.tripleQuote != "" ||
 		s.inBacktick ||
 		s.inRustRaw ||
@@ -374,6 +362,84 @@ func tripleQuoteAllowsBackslashEscape(q string, styles commentStyles) bool {
 	return true
 }
 
+func isPHPIdentStart(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80
+}
+
+func isPHPIdentContinue(c byte) bool {
+	return isPHPIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// matchPHPHeredocStart parses a PHP heredoc/nowdoc opener starting at line[i] ("<<<").
+// Valid forms: <<<LABEL, <<<"LABEL", <<<'LABEL' with valid PHP identifier characters
+// bounded to maxPHPHeredocLabelLen bytes. Malformed syntax returns malformed=true
+// so the lexer fails closed.
+func matchPHPHeredocStart(line string, i int) (label string, malformed bool) {
+	j := i + 3
+	for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+		j++
+	}
+	if j >= len(line) {
+		return "", true
+	}
+	var quote byte
+	if line[j] == '\'' || line[j] == '"' {
+		quote = line[j]
+		j++
+	}
+	if j >= len(line) || !isPHPIdentStart(line[j]) {
+		return "", true
+	}
+	start := j
+	for j < len(line) && isPHPIdentContinue(line[j]) {
+		if j-start >= maxPHPHeredocLabelLen {
+			return "", true
+		}
+		j++
+	}
+	label = line[start:j]
+	if !utf8.ValidString(label) {
+		return "", true
+	}
+	if quote != 0 {
+		if j >= len(line) || line[j] != quote {
+			return "", true
+		}
+		j++
+	}
+	for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+		j++
+	}
+	if j != len(line) {
+		return "", true
+	}
+	return label, false
+}
+
+// matchPHPHeredocEnd matches an exact or indented PHP 7.3+ heredoc/nowdoc closing
+// terminator line and returns the index immediately following the closing label.
+func matchPHPHeredocEnd(line, label string) (afterIdx int, ok bool) {
+	j := 0
+	for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+		j++
+	}
+	if !strings.HasPrefix(line[j:], label) {
+		return 0, false
+	}
+	endIdx := j + len(label)
+	if endIdx < len(line) && isPHPIdentContinue(line[endIdx]) {
+		return 0, false
+	}
+	k := endIdx
+	for k < len(line) && (line[k] == ' ' || line[k] == '\t') {
+		k++
+	}
+	if k < len(line) && (isPHPIdentContinue(line[k]) || line[k] == '$') {
+		return 0, false
+	}
+	return endIdx, true
+}
+
 // scanLineIgnoreWithState updates state across a single source line and returns
 // any valid inline envguard:ignore directive encountered outside strings.
 func scanLineIgnoreWithState(line string, styles commentStyles, state *multilineLexerState) (bool, map[string]bool) {
@@ -404,6 +470,15 @@ func scanLineIgnoreWithState(line string, styles commentStyles, state *multiline
 			state.psHereQuote = 0
 			// Parse anything after closing "@ / '@ (e.g. trailing # envguard:ignore comment).
 			return scanLineIgnoreFromIndex(line, 2, styles, state, &foundAll, &foundRules, recordComment)
+		}
+		return false, nil
+	}
+
+	// PHP heredoc / nowdoc continuation: closes on exact or indented PHP 7.3+ terminator line.
+	if state.phpHeredocLabel != "" {
+		if afterIdx, ok := matchPHPHeredocEnd(line, state.phpHeredocLabel); ok {
+			state.phpHeredocLabel = ""
+			return scanLineIgnoreFromIndex(line, afterIdx, styles, state, &foundAll, &foundRules, recordComment)
 		}
 		return false, nil
 	}
@@ -566,7 +641,7 @@ func scanLineIgnoreFromIndex(
 			continue
 		}
 
-		// 6. Active non-template multiline backtick string (e.g. Go `...`)
+		// 6. Active non-template multiline backtick string (e.g. Go/PHP `...`)
 		if state.inBacktick {
 			closed := false
 			for i < len(line) {
@@ -727,6 +802,18 @@ func scanLineIgnoreFromIndex(
 			continue
 		}
 
+		if styles.phpHeredoc && ch == '<' && strings.HasPrefix(line[i:], "<<<") {
+			label, malformed := matchPHPHeredocStart(line, i)
+			if malformed {
+				state.depthExceeded = true
+				*foundAll = false
+				*foundRules = nil
+				return returnResult()
+			}
+			state.phpHeredocLabel = label
+			return returnResult()
+		}
+
 		if styles.csharpVerbatim {
 			if openEnd, ok := matchCSharpVerbatimStart(line, i); ok {
 				state.inCSharpVerbatim = true
@@ -759,9 +846,21 @@ func scanLineIgnoreFromIndex(
 			continue
 		}
 
-		if styles.ansiCSingleQuote && ch == '$' && i+1 < len(line) && line[i+1] == '\'' {
-			state.activeQuote = quoteANSICSingle
-			i += 2
+		if styles.ansiCSingleQuote && ch == '$' {
+			j := i
+			for j < len(line) && line[j] == '$' {
+				j++
+			}
+			if j < len(line) && line[j] == '\'' {
+				if (j-i)%2 == 1 {
+					state.activeQuote = quoteANSICSingle
+				} else {
+					state.activeQuote = quoteSingle
+				}
+				i = j + 1
+				continue
+			}
+			i = j
 			continue
 		}
 
