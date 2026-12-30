@@ -754,29 +754,67 @@ func TrackedFiles(dir string, relPaths []string) (map[string]bool, error) {
 	return tracked, nil
 }
 
+// IsIgnoreCase reports whether git core.ignorecase is enabled for dir.
+func IsIgnoreCase(dir string) bool {
+	cmd := gitCommand(dir, "config", "--bool", "--get", "core.ignorecase")
+	cmd.Stderr = newStderrBuffer()
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
 // TrackedFilesInDirs reports all index-tracked file paths under relDirs.
 func TrackedFilesInDirs(dir string, relDirs []string) (map[string]bool, error) {
 	tracked := make(map[string]bool)
 	if len(relDirs) == 0 {
 		return tracked, nil
 	}
+
+	prefixes := make([]string, 0, len(relDirs))
+	for _, d := range relDirs {
+		clean := strings.TrimSuffix(filepath.ToSlash(d), "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		prefixes = append(prefixes, clean)
+	}
+	if len(prefixes) == 0 {
+		return tracked, nil
+	}
+
+	if IsIgnoreCase(dir) {
+		cmd := gitCommand(dir, "--literal-pathspecs", "ls-files", "-z")
+		var stdout bytes.Buffer
+		stderr := newStderrBuffer()
+		cmd.Stdout = &stdout
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		for _, entry := range bytes.Split(stdout.Bytes(), []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			s := string(entry)
+			for _, p := range prefixes {
+				if len(s) > len(p) && s[len(p)] == '/' && strings.EqualFold(s[:len(p)], p) {
+					tracked[s] = true
+					break
+				}
+			}
+		}
+		return tracked, nil
+	}
+
 	const batchSize = 200
-	for start := 0; start < len(relDirs); start += batchSize {
+	for start := 0; start < len(prefixes); start += batchSize {
 		end := start + batchSize
-		if end > len(relDirs) {
-			end = len(relDirs)
+		if end > len(prefixes) {
+			end = len(prefixes)
 		}
 		args := make([]string, 0, 4+(end-start))
 		args = append(args, "--literal-pathspecs", "ls-files", "-z", "--")
-		for _, d := range relDirs[start:end] {
-			clean := strings.TrimSuffix(filepath.ToSlash(d), "/")
-			if clean == "" || clean == "." {
-				continue
-			}
+		for _, clean := range prefixes[start:end] {
 			args = append(args, clean+"/")
-		}
-		if len(args) == 4 {
-			continue
 		}
 		cmd := gitCommand(dir, args...)
 		var stdout bytes.Buffer
