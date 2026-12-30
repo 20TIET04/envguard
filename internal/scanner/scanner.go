@@ -457,6 +457,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	var envRelPaths []string
 	var gitCheckPaths []string
 	seenGitCheck := make(map[string]bool)
+	var skippedTrackedDirs []string
 
 	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -472,6 +473,19 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		if d.IsDir() {
 			if p != cleanRoot {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
+					if isRepo && isTrackedFallbackDir(d.Name()) {
+						relDir, relErr := filepath.Rel(cleanRoot, p)
+						if relErr != nil {
+							return relErr
+						}
+						hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
+						if gErr != nil {
+							return gErr
+						}
+						if !hasGit {
+							skippedTrackedDirs = append(skippedTrackedDirs, filepath.ToSlash(relDir))
+						}
+					}
 					return filepath.SkipDir
 				}
 				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
@@ -521,6 +535,32 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	})
 	if walkErr != nil {
 		scanErrs = append(scanErrs, walkErr)
+	}
+	if isRepo && len(skippedTrackedDirs) > 0 {
+		trackedFiles, tErrs := collectTrackedFilesInSkippedDirs(cleanRoot, rootFS, skippedTrackedDirs)
+		scanErrs = append(scanErrs, tErrs...)
+		for _, tf := range trackedFiles {
+			if IsSensitiveEnvFile(tf.relPath) && !matcher.Match(tf.relPath) {
+				envRelPaths = append(envRelPaths, tf.relSlash)
+				if !seenGitCheck[tf.relSlash] {
+					seenGitCheck[tf.relSlash] = true
+					gitCheckPaths = append(gitCheckPaths, tf.relSlash)
+				}
+			}
+			if tf.size == 0 {
+				continue
+			}
+			entries = append(entries, fileEntry{
+				fullPath: tf.fullPath,
+				relPath:  tf.relPath,
+				relSlash: tf.relSlash,
+				size:     tf.size,
+			})
+			if !seenGitCheck[tf.relSlash] {
+				seenGitCheck[tf.relSlash] = true
+				gitCheckPaths = append(gitCheckPaths, tf.relSlash)
+			}
+		}
 	}
 
 	sort.Strings(envRelPaths)

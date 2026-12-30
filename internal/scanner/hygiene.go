@@ -149,6 +149,7 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 	var errs []error
 	var envRelPaths []string
 	isRepo := gitutil.IsGitRepo(cleanRoot)
+	var skippedTrackedDirs []string
 
 	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -160,6 +161,19 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 		if d.IsDir() {
 			if p != cleanRoot {
 				if shouldSkipWalkDir(d.Name(), isRepo) {
+					if isRepo && isTrackedFallbackDir(d.Name()) {
+						relDir, relErr := filepath.Rel(cleanRoot, p)
+						if relErr != nil {
+							return relErr
+						}
+						hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
+						if gErr != nil {
+							return gErr
+						}
+						if !hasGit {
+							skippedTrackedDirs = append(skippedTrackedDirs, filepath.ToSlash(relDir))
+						}
+					}
 					return filepath.SkipDir
 				}
 				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
@@ -186,6 +200,18 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 	})
 	if walkErr != nil {
 		errs = append(errs, walkErr)
+	}
+	if isRepo && len(skippedTrackedDirs) > 0 {
+		trackedFiles, tErrs := collectTrackedFilesInSkippedDirs(cleanRoot, rootFS, skippedTrackedDirs)
+		errs = append(errs, tErrs...)
+		for _, tf := range trackedFiles {
+			if IsSensitiveEnvFile(tf.relPath) {
+				if matcher != nil && matcher.Match(tf.relPath) {
+					continue
+				}
+				envRelPaths = append(envRelPaths, tf.relSlash)
+			}
+		}
 	}
 
 	if len(envRelPaths) == 0 {
