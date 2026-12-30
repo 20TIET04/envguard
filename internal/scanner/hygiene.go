@@ -148,7 +148,14 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 	var findings []Finding
 	var errs []error
 	var envRelPaths []string
-	isRepo := gitutil.IsGitRepo(cleanRoot)
+	dotGitInsp, err := discoverDotGit(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	isRepo, _, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
+	if repoErr != nil {
+		return nil, repoErr
+	}
 	var skippedTrackedDirs []string
 
 	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {

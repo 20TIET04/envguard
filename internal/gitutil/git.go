@@ -77,7 +77,11 @@ func RepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to find git root: %w", err)
 	}
-	p := filepath.FromSlash(strings.TrimSpace(string(out)))
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return "", fmt.Errorf("failed to find git root: empty output")
+	}
+	p := filepath.FromSlash(raw)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}

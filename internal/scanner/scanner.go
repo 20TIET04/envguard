@@ -419,7 +419,8 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		return findings, scanErr
 	}
 
-	if err := rejectSymlinkDotGit(cleanRoot); err != nil {
+	dotGitInsp, err := discoverDotGit(cleanRoot)
+	if err != nil {
 		return nil, err
 	}
 
@@ -442,13 +443,9 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 	}
 
-	isRepo := gitutil.IsGitRepo(cleanRoot)
-	if isRepo {
-		if repoRoot, rErr := gitutil.RepoRoot(cleanRoot); rErr == nil {
-			if err := rejectSymlinkDotGit(repoRoot); err != nil {
-				return nil, err
-			}
-		}
+	isRepo, _, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
+	if repoErr != nil {
+		return nil, repoErr
 	}
 
 	// Single WalkDir traversal collecting both regular scannable entries and
@@ -837,6 +834,31 @@ type stagedBlobJob struct {
 	targets []stagedTarget
 }
 
+func resolveVerifiedGitRepo(cleanRoot string, dotGitInsp *dotGitInspection) (bool, string, error) {
+	isRepo := gitutil.IsGitRepo(cleanRoot)
+	if !isRepo {
+		if dotGitInsp != nil && (dotGitInsp.atTargetDir || !isPathWithinDir(cleanRoot, dotGitInsp.cleanGitDir)) {
+			return false, "", fmt.Errorf("security error: .git entry exists at %s but git does not recognize %s as a work tree (possible core.worktree redirection or tampered .git)", dotGitInsp.parentDir, cleanRoot)
+		}
+		return false, "", nil
+	}
+
+	repoRoot, err := gitutil.RepoRoot(cleanRoot)
+	if err != nil {
+		return false, "", fmt.Errorf("failed to resolve git repository root for %s: %w", cleanRoot, err)
+	}
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return false, "", err
+	}
+	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return false, "", err
+	}
+	if err := validateRepoRootAgainstDotGit(repoRoot, dotGitInsp); err != nil {
+		return false, "", err
+	}
+	return true, repoRoot, nil
+}
+
 // ScanStagedWithOptions scans only content currently staged in the Git index,
 // decoupled from unstaged working-directory files.
 func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
@@ -850,14 +872,21 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 		return nil, err
 	}
 	cleanDir := filepath.Clean(dir)
-	if err := rejectSymlinkDotGit(cleanDir); err != nil {
+	dotGitInsp, err := discoverDotGit(cleanDir)
+	if err != nil {
 		return nil, err
 	}
 	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return nil, err
+	}
 	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return nil, err
+	}
+	if err := validateRepoRootAgainstDotGit(repoRoot, dotGitInsp); err != nil {
 		return nil, err
 	}
 

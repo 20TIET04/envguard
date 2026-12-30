@@ -42,14 +42,21 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 		return nil, err
 	}
 	cleanDir := filepath.Clean(dir)
-	if err := rejectSymlinkDotGit(cleanDir); err != nil {
+	dotGitInsp, err := discoverDotGit(cleanDir)
+	if err != nil {
 		return nil, err
 	}
 	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return nil, err
+	}
 	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return nil, err
+	}
+	if err := validateRepoRootAgainstDotGit(repoRoot, dotGitInsp); err != nil {
 		return nil, err
 	}
 

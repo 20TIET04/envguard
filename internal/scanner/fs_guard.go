@@ -207,6 +207,8 @@ func readBoundedGitControlLine(parentCleanDir, fileName, displayPath string) (st
 }
 
 type dotGitInspection struct {
+	parentDir      string
+	atTargetDir    bool
 	isRegularFile  bool
 	dotGitInfo     os.FileInfo
 	rawGitDir      string
@@ -262,6 +264,11 @@ func inspectDotGitEntry(dir string) (*dotGitInspection, error) {
 		}
 		return nil, fmt.Errorf("failed to inspect %s: %w", gitPath, err)
 	}
+	absParent, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve parent directory for %s: %w", gitPath, err)
+	}
+	absParent = filepath.Clean(absParent)
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("security error: refusing to use symlinked .git at %s", gitPath)
 	}
@@ -271,6 +278,7 @@ func inspectDotGitEntry(dir string) (*dotGitInspection, error) {
 			return nil, err
 		}
 		return &dotGitInspection{
+			parentDir:      absParent,
 			isRegularFile:  false,
 			dotGitInfo:     info,
 			rawGitDir:      gitPath,
@@ -312,6 +320,7 @@ func inspectDotGitEntry(dir string) (*dotGitInspection, error) {
 	}
 
 	return &dotGitInspection{
+		parentDir:      absParent,
 		isRegularFile:  true,
 		dotGitInfo:     dotGitInfo,
 		rawGitDir:      rawGitDir,
@@ -323,30 +332,31 @@ func inspectDotGitEntry(dir string) (*dotGitInspection, error) {
 	}, nil
 }
 
-// rejectSymlinkDotGit rejects symlinked .git entries as well as malformed,
-// oversized, binary, or symlink-traversing regular .git gitdir/commondir files
-// in dir or its nearest git-root ancestor.
-func rejectSymlinkDotGit(dir string) error {
+// discoverDotGit inspects dir and its ancestors for a .git entry, returning the
+// validated dotGitInspection for the nearest discovered .git entry (or nil if none).
+func discoverDotGit(dir string) (*dotGitInspection, error) {
 	insp, err := inspectDotGitEntry(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if insp != nil {
-		return nil
+		insp.atTargetDir = true
+		return insp, nil
 	}
 
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cur := filepath.Dir(absDir)
 	for {
 		insp, err := inspectDotGitEntry(cur)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if insp != nil {
-			return nil
+			insp.atTargetDir = false
+			return insp, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -354,20 +364,81 @@ func rejectSymlinkDotGit(dir string) error {
 		}
 		cur = parent
 	}
-	return nil
+	return nil, nil
+}
+
+// rejectSymlinkDotGit rejects symlinked .git entries as well as malformed,
+// oversized, binary, or symlink-traversing regular .git gitdir/commondir files
+// in dir or its nearest git-root ancestor.
+func rejectSymlinkDotGit(dir string) error {
+	_, err := discoverDotGit(dir)
+	return err
 }
 
 // ValidateDotGit validates dir against raw symlink traversal and validates any
 // .git directory or regular gitdir:/commondir file in dir or its nearest ancestor.
 func ValidateDotGit(dir string) error {
+	_, _, err := DiscoverDotGitParent(dir)
+	return err
+}
+
+// DiscoverDotGitParent validates dir against raw symlink traversal and locates
+// the physical parent directory of the nearest .git entry (if any).
+func DiscoverDotGitParent(dir string) (string, bool, error) {
 	info, err := rejectSymlinkTarget(dir, false)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	if info == nil || !info.IsDir() {
+		return "", false, nil
+	}
+	insp, err := discoverDotGit(dir)
+	if err != nil {
+		return "", false, err
+	}
+	if insp == nil {
+		return "", false, nil
+	}
+	return insp.parentDir, true, nil
+}
+
+// SameDirectory reports whether paths a and b refer to the same existing directory.
+func SameDirectory(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	if errA != nil || !infoA.IsDir() {
+		return false
+	}
+	infoB, errB := os.Stat(b)
+	if errB != nil || !infoB.IsDir() {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
+}
+
+func isPathWithinDir(p, dir string) bool {
+	absP, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absP)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func validateRepoRootAgainstDotGit(repoRoot string, insp *dotGitInspection) error {
+	if insp == nil {
 		return nil
 	}
-	return rejectSymlinkDotGit(dir)
+	if !SameDirectory(repoRoot, insp.parentDir) {
+		return fmt.Errorf("security error: git repository root %s does not match .git parent directory %s (untrusted core.worktree redirection)", repoRoot, insp.parentDir)
+	}
+	return nil
 }
 
 // VerifiedWorktreeCommonDir verifies that repoRoot is a genuine linked git worktree:

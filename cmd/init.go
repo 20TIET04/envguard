@@ -49,10 +49,14 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 }
 
 func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errOut io.Writer) error {
-	if err := scanner.ValidateDotGit(repoDir); err != nil {
+	dotGitParent, hasDotGit, err := scanner.DiscoverDotGitParent(repoDir)
+	if err != nil {
 		return err
 	}
 	if !gitutil.IsGitRepo(repoDir) {
+		if hasDotGit {
+			return fmt.Errorf("security error: .git entry exists at %s but git does not recognize %s as a work tree (possible core.worktree redirection or tampered .git)", dotGitParent, repoDir)
+		}
 		return fmt.Errorf("current directory is not a git repository (run 'git init' first)")
 	}
 
@@ -62,6 +66,17 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	}
 	if err := scanner.ValidateDotGit(repoRoot); err != nil {
 		return err
+	}
+
+	containmentRoot := repoRoot
+	if hasDotGit {
+		containmentRoot = dotGitParent
+		if !scanner.SameDirectory(repoRoot, dotGitParent) {
+			if !opts.allowGlobal {
+				return fmt.Errorf("refusing to install hook: core.worktree redirects repository root to %q away from .git parent directory %q; pass --allow-global to override", repoRoot, dotGitParent)
+			}
+			fmt.Fprintf(errOut, "warning: core.worktree redirects repository root to %q away from .git parent directory %q\n", sanitize.TerminalText(repoRoot), sanitize.TerminalText(dotGitParent))
+		}
 	}
 
 	localHooks, hasLocal := gitutil.LocalHooksPath(repoDir)
@@ -79,10 +94,10 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	}
 
 	trustedCommonDir := ""
-	if isHooksDirContained(commonDir, repoRoot, "") {
+	if isHooksDirContained(commonDir, containmentRoot, "") {
 		trustedCommonDir = commonDir
 	} else {
-		wtCommonDir, isWT, wtErr := scanner.VerifiedWorktreeCommonDir(repoRoot)
+		wtCommonDir, isWT, wtErr := scanner.VerifiedWorktreeCommonDir(containmentRoot)
 		if wtErr != nil {
 			return wtErr
 		}
@@ -116,7 +131,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
-	contained := isHooksDirContained(absHooksDir, repoRoot, trustedCommonDir)
+	contained := isHooksDirContained(absHooksDir, containmentRoot, trustedCommonDir)
 	localTilde := hasLocal && strings.HasPrefix(strings.TrimSpace(localHooks), "~")
 
 	if !contained || localTilde {
@@ -129,9 +144,9 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 				localEscapes = true
 			} else if localIsRelative {
 				resolvedLocal := filepath.Join(repoRoot, cleanLocal)
-				localEscapes = !isHooksDirContained(resolvedLocal, repoRoot, trustedCommonDir)
+				localEscapes = !isHooksDirContained(resolvedLocal, containmentRoot, trustedCommonDir)
 			} else {
-				localEscapes = !isHooksDirContained(cleanLocal, repoRoot, trustedCommonDir)
+				localEscapes = !isHooksDirContained(cleanLocal, containmentRoot, trustedCommonDir)
 			}
 		}
 
