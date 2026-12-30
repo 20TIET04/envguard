@@ -279,19 +279,52 @@ var (
 	placeholderMarkers      = []string{
 		"your_api_key", "your-api-key", "your_secret", "your-secret",
 		"your_token", "your-token", "your_password", "your-password",
-		"placeholder", "changeme", "replace_me", "replace-me",
-		"insert_here", "xxxxxxx",
+		"placeholder", "replace_me", "replace-me",
+		"insert_here",
 	}
+	// Delimited match keeps S3cr3tplaceholder!9 flagged.
+	delimitedPlaceholderPattern = regexp.MustCompile(
+		`(?i)(?:^|[_\-./:\s])(?:your[_-]api[_-]key|your[_-]secret|your[_-]token|your[_-]password|placeholder|replace[_-]me|insert_here)(?:$|[_\-./:\s])`,
+	)
 )
 
-func isLikelyPlaceholder(val string) bool {
-	lower := strings.ToLower(val)
+func isRepeatedX(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != 'x' {
+			return false
+		}
+	}
+	return true
+}
+
+func isExactPlaceholder(val string) bool {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" {
+		return false
+	}
+	if isRepeatedX(lower) {
+		return true
+	}
 	for _, marker := range placeholderMarkers {
-		if strings.Contains(lower, marker) {
+		if lower == marker {
 			return true
 		}
 	}
 	return false
+}
+
+func isLikelyPlaceholder(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return false
+	}
+	if isRepeatedX(strings.ToLower(v)) {
+		return true
+	}
+	return delimitedPlaceholderPattern.MatchString(v)
 }
 
 // templateReferencePatterns describe explicit, balanced template/variable
@@ -755,7 +788,7 @@ func isTemplateDatabaseURL(u string) bool {
 	}
 	// Only an explicit, balanced template that spans the WHOLE password is
 	// excluded; passwords merely containing "{{", "${" or "}}" are real.
-	if isTemplateReference(pass) || isLikelyPlaceholder(pass) {
+	if isTemplateReference(pass) || isExactPlaceholder(pass) {
 		return true
 	}
 	return false
