@@ -72,14 +72,38 @@ var (
 )
 
 func CheckConfigHygiene(root string) ([]Finding, error) {
-	if _, err := rejectSymlinkTarget(root, false); err != nil {
+	rootInfo, err := rejectSymlinkTarget(root, false)
+	if err != nil {
 		return nil, err
 	}
-	matcher, mErr := LoadIgnoreMatcher(root)
+	cleanRoot := filepath.Clean(root)
+	if !rootInfo.IsDir() {
+		matcher, mErr := LoadIgnoreMatcher(cleanRoot)
+		if mErr != nil {
+			matcher = &IgnoreMatcher{}
+		}
+		findings, hErr := checkConfigHygiene(root, matcher, ScanOptions{})
+		return findings, errors.Join(mErr, hErr)
+	}
+	dotGitInsp, err := discoverDotGit(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	isRepo, repoRoot, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
+	if repoErr != nil {
+		return nil, repoErr
+	}
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open scan root %s: %w", root, err)
+	}
+	defer rootFS.Close()
+
+	matcher, mErr := loadDirIgnoreMatcher(cleanRoot, rootFS, isRepo, repoRoot, newWarnSink(nil))
 	if mErr != nil {
 		matcher = &IgnoreMatcher{}
 	}
-	findings, hErr := checkConfigHygiene(root, matcher, ScanOptions{})
+	findings, hErr := checkConfigHygieneInRoot(cleanRoot, rootFS, matcher, ScanOptions{})
 	return findings, errors.Join(mErr, hErr)
 }
 

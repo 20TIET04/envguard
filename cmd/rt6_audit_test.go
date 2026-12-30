@@ -244,3 +244,48 @@ func TestInitHookBoundedReadAndRootConfinement(t *testing.T) {
 		}
 	})
 }
+
+func TestScanSARIFFileRejectsSymlinksAndWritesAtomically(t *testing.T) {
+	binPath := buildEnvguardTestBinary(t)
+	env := isolatedGitEnv(t)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "clean.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	sarifPath := filepath.Join(outDir, "report.sarif")
+	code, _, stderr := runCLISplit(t, binPath, dir, env, "scan", "--sarif-file", sarifPath, ".")
+	if code != ExitCodeOK {
+		t.Fatalf("expected --sarif-file to succeed with rc=0, got %d (stderr=%q)", code, stderr)
+	}
+	data, err := os.ReadFile(sarifPath)
+	if err != nil {
+		t.Fatalf("failed to read SARIF output: %v", err)
+	}
+	if !strings.Contains(string(data), `"version": "2.1.0"`) {
+		t.Fatalf("expected SARIF 2.1.0 JSON content, got %q", string(data))
+	}
+
+	// Symlink target must be rejected with exit code 2 without clobbering the victim file.
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victim, []byte("SENSITIVE"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symSarif := filepath.Join(outDir, "evil.sarif")
+	if err := os.Symlink(victim, symSarif); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	code, _, stderr = runCLISplit(t, binPath, dir, env, "scan", "--sarif-file", symSarif, ".")
+	if code != ExitCodeError {
+		t.Fatalf("EG-RT6-11: expected rc=%d when --sarif-file targets symlink, got %d (stderr=%q)", ExitCodeError, code, stderr)
+	}
+	gotVictim, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotVictim) != "SENSITIVE" {
+		t.Fatalf("EG-RT6-11: --sarif-file clobbered symlink target: %q", string(gotVictim))
+	}
+}

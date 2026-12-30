@@ -430,22 +430,22 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	}
 	defer rootFS.Close()
 
+	isRepo, repoRoot, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
+	if repoErr != nil {
+		return nil, repoErr
+	}
+
 	var findings []Finding
 	var scanErrs []error
 
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
 		var mErr error
-		matcher, mErr = loadIgnoreMatcherInRootWithWarn(rootFS, cleanRoot, sink)
+		matcher, mErr = loadDirIgnoreMatcher(cleanRoot, rootFS, isRepo, repoRoot, sink)
 		if mErr != nil {
 			scanErrs = append(scanErrs, mErr)
 			matcher = &IgnoreMatcher{}
 		}
-	}
-
-	isRepo, _, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
-	if repoErr != nil {
-		return nil, repoErr
 	}
 
 	// Single WalkDir traversal collecting both regular scannable entries and

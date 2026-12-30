@@ -25,7 +25,22 @@ const (
 )
 
 type IgnoreMatcher struct {
-	patterns []string
+	patterns   []string
+	pathPrefix string
+}
+
+func (m *IgnoreMatcher) withPathPrefix(prefix string) *IgnoreMatcher {
+	if m == nil {
+		return &IgnoreMatcher{}
+	}
+	clean := strings.Trim(strings.TrimPrefix(filepath.ToSlash(prefix), "./"), "/")
+	if clean == "" || clean == "." {
+		return m
+	}
+	return &IgnoreMatcher{
+		patterns:   m.patterns,
+		pathPrefix: clean,
+	}
 }
 
 func loadIgnoreDataWithWarn(data []byte, readErr error, ignorePath string, sink *warnSink) (*IgnoreMatcher, error) {
@@ -60,6 +75,47 @@ func loadIgnoreMatcherInRootWithWarn(rootFS *os.Root, displayRoot string, sink *
 	ignorePath := filepath.Join(displayRoot, ".envguardignore")
 	data, err := readRegularFileLimitedInRoot(rootFS, ".envguardignore", maxFileSizeBytes)
 	return loadIgnoreDataWithWarn(data, err, ignorePath, sink)
+}
+
+func computeRepoSubPrefix(repoRoot, cleanRoot string) string {
+	if repoRoot == "" || SameDirectory(repoRoot, cleanRoot) {
+		return ""
+	}
+	absClean, err := filepath.Abs(cleanRoot)
+	if err != nil {
+		return ""
+	}
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return ""
+	}
+	if rel, rErr := filepath.Rel(absRepo, absClean); rErr == nil && rel != "." && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(rel)
+	}
+	realRepo, rErr1 := filepath.EvalSymlinks(absRepo)
+	realClean, rErr2 := filepath.EvalSymlinks(absClean)
+	if rErr1 == nil && rErr2 == nil {
+		if rel, rErr := filepath.Rel(realRepo, realClean); rErr == nil && rel != "." && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return ""
+}
+
+func loadDirIgnoreMatcher(cleanRoot string, rootFS *os.Root, isRepo bool, repoRoot string, sink *warnSink) (*IgnoreMatcher, error) {
+	if !isRepo || repoRoot == "" || SameDirectory(repoRoot, cleanRoot) {
+		return loadIgnoreMatcherInRootWithWarn(rootFS, cleanRoot, sink)
+	}
+	repoFS, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open repository root %s for .envguardignore: %w", repoRoot, err)
+	}
+	defer repoFS.Close()
+	m, mErr := loadIgnoreMatcherInRootWithWarn(repoFS, repoRoot, sink)
+	if mErr != nil {
+		return nil, mErr
+	}
+	return m.withPathPrefix(computeRepoSubPrefix(repoRoot, cleanRoot)), nil
 }
 
 func LoadStagedIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {
@@ -106,6 +162,9 @@ func (m *IgnoreMatcher) Match(relPath string) bool {
 		return false
 	}
 	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	if m.pathPrefix != "" {
+		rel = m.pathPrefix + "/" + rel
+	}
 	base := path.Base(rel)
 
 	if IsSensitiveEnvFile(rel) {

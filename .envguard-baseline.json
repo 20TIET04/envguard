@@ -1,0 +1,149 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "fingerprint": "5b0c7b72a6116e116e0f9984b86e97dbc946ad1b45604d58f5a33059308376e9",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/rt6_audit_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "a2558883474c97691dbb9163dda07173963b3b199736a79e93baa65fcf55f47c",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/rt6_audit_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "e33acac9797e3b9a6946d917f878acbdd6232409b14dc4a398d87b6b4b76affb",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/rt6_audit_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "ef1e5c007cf172ff80ca83f69ae4111e09b4a47daca61b18e48be6b7d6d5bae4",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/rt6_audit_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "fc8a06dd1dacbeebf14181c55df0d1297e62275cd3dac1c28a0f54e19a27afb0",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/rt6_audit_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "4a30c19c873e7a6aa0f1558ef64d3e2da185562f0c22ba6088aecad1d48bef72",
+      "rule_id": "ANTHROPIC-API-KEY",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "e4c1ca8edcbd08e37a9699a148a1a2ff58c47747fb18d11b5515080a7b12a1fe",
+      "rule_id": "AWS-ACCESS-KEY",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "e4c1ca8edcbd08e37a9699a148a1a2ff58c47747fb18d11b5515080a7b12a1fe",
+      "rule_id": "AWS-ACCESS-KEY",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "e4c1ca8edcbd08e37a9699a148a1a2ff58c47747fb18d11b5515080a7b12a1fe",
+      "rule_id": "AWS-ACCESS-KEY",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "e4c1ca8edcbd08e37a9699a148a1a2ff58c47747fb18d11b5515080a7b12a1fe",
+      "rule_id": "AWS-ACCESS-KEY",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "e3f892c232217ba39c33467f16a5b7544b2eb51b6c30743388dc3fea586d9f7e",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "fd5fdd017567c26f1b1dc5b1a2cba6a4fe5cf3b9e955a4c54f3033408a280d4b",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "b58d5db5554db7f2a2cc930cd8417c5990ca0a4df8d64e0c19b0fae046d9c229",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/scanner_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "a841080b85552172cc132684639d07d1a2570d080a72897f9a568ad6ea71073d",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v162_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "a841080b85552172cc132684639d07d1a2570d080a72897f9a568ad6ea71073d",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v162_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "bf92db02b2938157009f5e5d360c74f14835b05c3c1bb6377faf373d0b245476",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v162_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "d28f53048948e4ef41635ed31e55e29882b6faf91e29a6c3fe51a91f299d25af",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v165_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "58ec25d21776648b85af399dd94ffad86cc30a7a5f7cb524f94084b025b523a4",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/v16_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "5751ce4fd2a9258c8854d74efc61bef3a9bb239a2aaa23b74b3d0098cd119697",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "bc0208a503108d110ddb30d0bd495738a969e6ffbb9b2e2f5854af8584e39a61",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "c3483030b0d7a36f3f540ecd51b55ff79d55f580085886b71beda929a8e476dd",
+      "rule_id": "DATABASE-URL-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "CRITICAL"
+    },
+    {
+      "fingerprint": "31d696c0fb9b9d866d35011495e4d83e78feddd7e9429c1ae6da1612954edefa",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "b08e7743b7aee705ac585d6353a356847a9bbd443be2becd8a77dcca51e0dd12",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "HIGH"
+    },
+    {
+      "fingerprint": "f8652977d7e3a67f866e9761864c17d24102e2fd20a1a332b9fd855025abfb48",
+      "rule_id": "HIGH-ENTROPY-SECRET",
+      "file": "internal/scanner/v180_placeholder_test.go",
+      "severity": "HIGH"
+    }
+  ]
+}

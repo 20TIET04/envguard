@@ -402,6 +402,19 @@ func DiscoverDotGitParent(dir string) (string, bool, error) {
 	return insp.parentDir, true, nil
 }
 
+// RejectSymlinkOutputPath rejects symlinked output paths (including symlinked
+// parent components) and non-regular existing targets (FIFOs, devices, dirs).
+func RejectSymlinkOutputPath(target string) error {
+	info, err := rejectSymlinkTarget(target, true)
+	if err != nil {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("security error: refusing to write to non-regular file %s", target)
+	}
+	return nil
+}
+
 // SameDirectory reports whether paths a and b refer to the same existing directory.
 func SameDirectory(a, b string) bool {
 	infoA, errA := os.Stat(a)

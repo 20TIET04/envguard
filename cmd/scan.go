@@ -16,12 +16,19 @@ var (
 	noIgnore      bool
 	jsonOutput    bool
 	sarifOutput   bool
+	sarifFilePath string
 	failOn        string
 	baselinePath  string
 	writeBaseline string
 )
 
 func renderFindings(findings []scanner.Finding) error {
+	if sarifFilePath != "" {
+		if err := output.WriteSARIFFile(sarifFilePath, findings, Version); err != nil {
+			return err
+		}
+		return nil
+	}
 	if sarifOutput {
 		if err := output.PrintSARIF(findings, Version); err != nil {
 			return fmt.Errorf("failed to encode sarif: %w", err)
@@ -44,8 +51,8 @@ var scanCmd = &cobra.Command{
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = false
-		if jsonOutput && sarifOutput {
-			return fmt.Errorf("cannot use --json and --sarif together")
+		if jsonOutput && (sarifOutput || sarifFilePath != "") {
+			return fmt.Errorf("cannot use --json with --sarif or --sarif-file")
 		}
 		if stagedOnly && scanHistory {
 			return fmt.Errorf("cannot use --staged and --history together")
@@ -87,7 +94,7 @@ var scanCmd = &cobra.Command{
 			})
 		}
 		if err != nil {
-			if jsonOutput || sarifOutput || len(findings) > 0 {
+			if jsonOutput || sarifOutput || sarifFilePath != "" || len(findings) > 0 {
 				_ = renderFindings(findings)
 			}
 			return fmt.Errorf("scan failed: %w", err)
@@ -130,6 +137,7 @@ func init() {
 	scanCmd.Flags().BoolVar(&noIgnore, "no-ignore", false, "Disable .envguardignore rules and inline envguard:ignore comments during the scan")
 	scanCmd.Flags().BoolVar(&jsonOutput, "json", false, "Output findings in JSON format for CI/CD pipelines")
 	scanCmd.Flags().BoolVar(&sarifOutput, "sarif", false, "Output findings in SARIF 2.1.0 format for GitHub Code Scanning")
+	scanCmd.Flags().StringVar(&sarifFilePath, "sarif-file", "", "Write SARIF 2.1.0 output atomically to a regular file (rejecting symlinks)")
 	scanCmd.Flags().StringVar(&failOn, "fail-on", "medium", "Minimum severity to fail with exit code 1 (medium, high, critical)")
 	scanCmd.Flags().StringVar(&baselinePath, "baseline", "", "Path to a baseline JSON file to suppress known findings")
 	scanCmd.Flags().StringVar(&writeBaseline, "write-baseline", "", "Write current findings as a baseline JSON file and exit 0")

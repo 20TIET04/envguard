@@ -57,9 +57,13 @@ jobs:
       - name: Self-scan repository
         run: |
           ./envguard version
-          ./envguard scan .
+          if [ "$(tr -d '\r' < .envguardignore)" != '*_test.go' ]; then
+            echo "error: .envguardignore was modified; PRs must not widen .envguardignore to bypass self-scan" >&2
+            exit 1
+          fi
+          ./envguard scan --no-ignore --baseline .envguard-baseline.json .
           ./envguard scan --history .
-          ./envguard scan --sarif . > /dev/null
+          ./envguard scan --no-ignore --baseline .envguard-baseline.json --sarif-file "${RUNNER_TEMP}/envguard.sarif" .
 
   cross-platform-test:
     name: Test (${{ matrix.os }})

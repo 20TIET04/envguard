@@ -571,3 +571,34 @@ func TestIgnoreMatcherPatternCapFailsClosed(t *testing.T) {
 		t.Fatalf("EG-RT6-08: expected ScanDir to fail closed when .envguardignore exceeds pattern limit")
 	}
 }
+
+func TestScanDirSubdirUsesRepoRootEnvguardIgnore(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepoForTrackedTest(t, repo)
+
+	aws := "AKIA" + "1234567890ABCDEF"
+	secretLine := "AWS_KEY=" + aws + "\n"
+
+	// Root .envguardignore ignores only packages/app/allowed.go.
+	writeTrackedTestFile(t, filepath.Join(repo, ".envguardignore"), "packages/app/allowed.go\n")
+	// Untrusted nested .envguardignore tries to ignore everything under packages/app.
+	writeTrackedTestFile(t, filepath.Join(repo, "packages", "app", ".envguardignore"), "*\n")
+	writeTrackedTestFile(t, filepath.Join(repo, "packages", "app", "allowed.go"), secretLine)
+	writeTrackedTestFile(t, filepath.Join(repo, "packages", "app", "leak.go"), secretLine)
+	writeTrackedTestFile(t, filepath.Join(repo, "packages", "app", ".env"), "APP_ENV=prod\n")
+
+	subDir := filepath.Join(repo, "packages", "app")
+	findings, err := ScanDir(subDir)
+	if err != nil {
+		t.Fatalf("ScanDir(subDir) failed: %v", err)
+	}
+	if !hasFinding(findings, "leak.go", "AWS-ACCESS-KEY") {
+		t.Fatalf("EG-RT6-11: nested .envguardignore must not suppress leak.go in subdir scan, got %+v", findings)
+	}
+	if hasFinding(findings, "allowed.go", "") {
+		t.Fatalf("EG-RT6-11: repoRoot .envguardignore must still match repo-relative packages/app/allowed.go, got %+v", findings)
+	}
+	if !hasHygieneFinding(findings, ".env", "HYGIENE-ENV-NOT-IGNORED") {
+		t.Fatalf("EG-RT6-11: expected hygiene finding for .env in subdir scan, got %+v", findings)
+	}
+}
