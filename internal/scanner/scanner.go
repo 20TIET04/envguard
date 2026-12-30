@@ -92,7 +92,7 @@ func (s *warnSink) warnf(format string, args ...any) {
 
 var (
 	ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
-	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^-)\s*(?:(?:![^\s]+|&[^\s]+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?\s*$`)
+	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^(?:-\s+)*-)\s*(?:(?:![^\s]+|&[^\s]+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?\s*$`)
 )
 
 type ScanOptions struct {
@@ -1115,11 +1115,23 @@ func stripYAMLTrailingComment(line string) string {
 			continue
 		}
 		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
+			if inSingle {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			} else if yamlQuoteCanStart(line, i) {
+				inSingle = true
+			}
 			continue
 		}
 		if ch == '"' && !inSingle {
-			inDouble = !inDouble
+			if inDouble {
+				inDouble = false
+			} else if yamlQuoteCanStart(line, i) {
+				inDouble = true
+			}
 			continue
 		}
 		if !inSingle && !inDouble && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {

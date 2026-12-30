@@ -444,3 +444,106 @@ services:
 		}
 	})
 }
+
+func TestMultilineIgnoreAntiSmuggling(t *testing.T) {
+	rules := DefaultRules()
+	aws := "AKIA" + "1234567890ABCDEF"
+
+	mustFlag := []struct {
+		name    string
+		path    string
+		content string
+	}{
+		{
+			name:    "YAML nested sequence block scalar (- - |)",
+			path:    "config.yml",
+			content: "- - |\n  " + aws + " # envguard:ignore\n",
+		},
+		{
+			name:    "YAML key with apostrophe and trailing comment before block scalar",
+			path:    "config.yaml",
+			content: "it's_key: | # comment\n  " + aws + " # envguard:ignore\n",
+		},
+		{
+			name:    "Shell double-quoted $(...) with # \" comment does not close outer quote",
+			path:    "deploy.sh",
+			content: "X=\"$(\n  # \"\n)\n" + aws + " # envguard:ignore\n\"\n",
+		},
+		{
+			name:    "Envrc double-quoted $(...) with nested quotes does not close outer quote",
+			path:    ".envrc",
+			content: "export X=\"$(echo \"hi\" # \"\n)\n" + aws + " # envguard:ignore\n\"\n",
+		},
+		{
+			name:    "Python 3.12+ f-string multiline expression with # \" comment",
+			path:    "app.py",
+			content: "s = f\"{ (\n    'x' # \"\n) } " + aws + " # envguard:ignore \"\n",
+		},
+		{
+			name:    "Python 3.12+ f-string same-quote reuse inside {...}",
+			path:    "app.py",
+			content: "s = f\"{'a'}{\"b\"} " + aws + " # envguard:ignore\"\n",
+		},
+		{
+			name:    "Python 3.12+ f-string excessive nesting fails closed",
+			path:    "app.py",
+			content: "s = " + strings.Repeat("f\"{", 40) + "'x'" + strings.Repeat("}\"", 40) + "\nKEY = \"" + aws + "\" # envguard:ignore\n",
+		},
+		{
+			name:    "Vue multiline JS template literal blocks smuggled HTML and JS ignore comments",
+			path:    "App.vue",
+			content: "<script>\nconst s = `\n" + aws + " <!-- envguard:ignore --> // envguard:ignore\n`;\n</script>\n",
+		},
+		{
+			name:    "Svelte multiline JS template literal with escaped backtick blocks smuggled ignore",
+			path:    "App.svelte",
+			content: "<script>\nconst s = `\\`\n" + aws + " <!-- envguard:ignore -->\n`;\n</script>\n",
+		},
+	}
+
+	for _, tc := range mustFlag {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := scanReaderWithOptions(strings.NewReader(tc.content), tc.path, rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("scanReaderWithOptions failed: %v", err)
+			}
+			if !hasFinding(findings, tc.path, "AWS-ACCESS-KEY") {
+				t.Fatalf("EG-RT6-07: expected AWS-ACCESS-KEY finding for %s, got %+v", tc.name, findings)
+			}
+		})
+	}
+
+	// Legitimate top-level ignore comments must still work after properly closed strings.
+	legit := []struct {
+		name    string
+		path    string
+		content string
+	}{
+		{
+			name:    "Python closed f-string followed by # envguard:ignore",
+			path:    "app.py",
+			content: "s = f\"prefix {name} " + aws + "\" # envguard:ignore\n",
+		},
+		{
+			name:    "Vue legitimate JS // envguard:ignore outside template",
+			path:    "App.vue",
+			content: "<script>\nconst k = \"" + aws + "\"; // envguard:ignore\n</script>\n",
+		},
+		{
+			name:    "Svelte legitimate HTML comment outside template",
+			path:    "App.svelte",
+			content: "<!-- envguard:ignore --> " + aws + "\n",
+		},
+	}
+	for _, tc := range legit {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := scanReaderWithOptions(strings.NewReader(tc.content), tc.path, rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("scanReaderWithOptions failed: %v", err)
+			}
+			if len(findings) != 0 {
+				t.Fatalf("expected legitimate ignore to suppress finding in %s, got %+v", tc.name, findings)
+			}
+		})
+	}
+}

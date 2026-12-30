@@ -22,6 +22,8 @@ type commentStyles struct {
 	multilineDoubleQuote   bool // "..." spans unescaped newlines (Rust, Bash/sh/zsh/envrc, PHP, PowerShell)
 	multilineSingleQuote   bool // '...' spans unescaped newlines (Bash/sh/zsh/envrc, PHP, PowerShell)
 	backslashLineContQuote bool // "..." and '...' continue across lines via trailing \ (Python, JS/TS, C/C++)
+	shellDoubleQuoteSub    bool // Bash/sh/zsh/envrc $(...) command substitution nested inside "..."
+	pythonFString          bool // Python 3.12+ f"..." / f'...' / f"""...""" / f'''...''' with {...} nesting
 	yamlBlocks             bool
 	yamlQuotes             bool
 	tripleQuotes           bool // """...""" and '''...'''
@@ -63,6 +65,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 			backtickQuote:        true,
 			multilineDoubleQuote: true,
 			multilineSingleQuote: true,
+			shellDoubleQuoteSub:  true,
 		}
 	}
 	if base == "makefile" || base == "gnumakefile" {
@@ -83,6 +86,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 			backtickQuote:        true,
 			multilineDoubleQuote: true,
 			multilineSingleQuote: true,
+			shellDoubleQuoteSub:  true,
 		}
 	case ".ps1":
 		return commentStyles{
@@ -101,7 +105,7 @@ func commentStylesForPath(displayPath string) commentStyles {
 		// "// envguard:ignore" cannot silently drop findings from text files.
 		return commentStyles{hash: true}
 	case ".py":
-		return commentStyles{hash: true, tripleQuotes: true, backslashLineContQuote: true}
+		return commentStyles{hash: true, tripleQuotes: true, backslashLineContQuote: true, pythonFString: true}
 	case ".toml":
 		return commentStyles{hash: true, singleQuoteNoEscape: true, tripleQuotes: true, tomlTriple: true}
 	case ".go":
@@ -149,7 +153,18 @@ func commentStylesForPath(displayPath string) commentStyles {
 		return commentStyles{blockC: true}
 	case ".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl":
 		return commentStyles{sqlDash: true, blockC: true, singleQuoteNoEscape: true, backtickQuote: true}
-	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".vue", ".svelte", ".xhtml":
+	case ".vue", ".svelte":
+		return commentStyles{
+			html:                   true,
+			slashSlash:             true,
+			blockC:                 true,
+			backtickQuote:          true,
+			backtickEscape:         true,
+			multilineBT:            true,
+			jsTemplate:             true,
+			backslashLineContQuote: true,
+		}
+	case ".html", ".htm", ".xml", ".svg", ".md", ".markdown", ".xhtml":
 		return commentStyles{html: true, backtickQuote: true}
 	default:
 		// .env, .env.local, app.env, app.env.production, .envguardignore: '#' comments only.
@@ -180,6 +195,16 @@ type jsTemplateFrame struct {
 	braceDepth int
 }
 
+type shellCmdSubstFrame struct {
+	parenDepth int
+}
+
+type pyFStringFrame struct {
+	delim      string
+	inExpr     bool
+	braceDepth int
+}
+
 type multilineLexerState struct {
 	inBlockComment   bool
 	inPSBlockComment bool
@@ -194,6 +219,8 @@ type multilineLexerState struct {
 	cppRawDelim      string
 	activeQuote      activeQuoteKind
 	templateStack    []jsTemplateFrame
+	shellSubstStack  []shellCmdSubstFrame
+	pyFStringStack   []pyFStringFrame
 	depthExceeded    bool
 }
 
@@ -205,7 +232,9 @@ func (s *multilineLexerState) inStringAtLineStart() bool {
 		s.inRustRaw ||
 		s.inCSharpVerbatim ||
 		s.inCppRaw ||
-		s.activeQuote != quoteNone {
+		s.activeQuote != quoteNone ||
+		len(s.shellSubstStack) > 0 ||
+		len(s.pyFStringStack) > 0 {
 		return true
 	}
 	if len(s.templateStack) > 0 && !s.templateStack[len(s.templateStack)-1].inExpr {
@@ -231,6 +260,46 @@ func hasRepeatedChar(s string, pos int, ch byte, count int) bool {
 		}
 	}
 	return true
+}
+
+// matchPythonFStringStart checks if line[i:] starts a Python f-string opener
+// (f/F/rf/fr/rF/Fr/RF/FR/Rf/fR followed by single, double, or triple quotes).
+func matchPythonFStringStart(line string, i int) (delim string, openEnd int, ok bool) {
+	if i > 0 && isASCIIIdentContinue(line[i-1]) {
+		return "", 0, false
+	}
+	j := i
+	hasF := false
+	hasR := false
+	for j < len(line) && j-i < 2 {
+		switch line[j] {
+		case 'f', 'F':
+			if hasF {
+				return "", 0, false
+			}
+			hasF = true
+			j++
+		case 'r', 'R':
+			if hasR {
+				return "", 0, false
+			}
+			hasR = true
+			j++
+		default:
+			goto checkQuote
+		}
+	}
+checkQuote:
+	if !hasF || j >= len(line) {
+		return "", 0, false
+	}
+	if strings.HasPrefix(line[j:], `"""`) || strings.HasPrefix(line[j:], `'''`) {
+		return line[j : j+3], j + 3, true
+	}
+	if line[j] == '"' || line[j] == '\'' {
+		return line[j : j+1], j + 1, true
+	}
+	return "", 0, false
 }
 
 // matchRustRawStringStart checks if line[i:] starts r"...", r#"..."#, br#"..."#, or cr#"..."#.
@@ -573,6 +642,7 @@ func scanLineIgnoreFromIndex(
 
 			closed := false
 			trailingEsc := false
+			enteredSub := false
 			for i < len(line) {
 				if allowEsc && line[i] == escChar {
 					if i+1 >= len(line) {
@@ -583,6 +653,19 @@ func scanLineIgnoreFromIndex(
 					i += 2
 					continue
 				}
+				if state.activeQuote == quoteDouble && styles.shellDoubleQuoteSub && line[i] == '$' && i+1 < len(line) && line[i+1] == '(' {
+					if len(state.shellSubstStack) >= maxTemplateNestingDepth {
+						state.depthExceeded = true
+						*foundAll = false
+						*foundRules = nil
+					} else {
+						state.shellSubstStack = append(state.shellSubstStack, shellCmdSubstFrame{parenDepth: 0})
+					}
+					state.activeQuote = quoteNone
+					i += 2
+					enteredSub = true
+					break
+				}
 				if line[i] == closeChar {
 					state.activeQuote = quoteNone
 					i++
@@ -590,6 +673,9 @@ func scanLineIgnoreFromIndex(
 					break
 				}
 				i++
+			}
+			if enteredSub {
+				continue
 			}
 			if !closed {
 				keepOpen := false
@@ -636,6 +722,53 @@ func scanLineIgnoreFromIndex(
 				i++
 			}
 			if !transitioned {
+				return returnResult()
+			}
+			continue
+		}
+
+		// 5b. Active Python 3.12+ f-string literal text (outside {...})
+		if len(state.pyFStringStack) > 0 && !state.pyFStringStack[len(state.pyFStringStack)-1].inExpr {
+			top := &state.pyFStringStack[len(state.pyFStringStack)-1]
+			transitioned := false
+			trailingEsc := false
+			for i < len(line) {
+				if line[i] == '\\' {
+					if i+1 >= len(line) {
+						trailingEsc = true
+						i++
+						break
+					}
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(line[i:], top.delim) {
+					i += len(top.delim)
+					state.pyFStringStack = state.pyFStringStack[:len(state.pyFStringStack)-1]
+					transitioned = true
+					break
+				}
+				if line[i] == '{' {
+					if i+1 < len(line) && line[i+1] == '{' {
+						i += 2
+						continue
+					}
+					top.inExpr = true
+					top.braceDepth = 0
+					i++
+					transitioned = true
+					break
+				}
+				if line[i] == '}' && i+1 < len(line) && line[i+1] == '}' {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if !transitioned {
+				if len(top.delim) == 1 && !trailingEsc {
+					state.pyFStringStack = state.pyFStringStack[:len(state.pyFStringStack)-1]
+				}
 				return returnResult()
 			}
 			continue
@@ -745,6 +878,67 @@ func scanLineIgnoreFromIndex(
 			}
 		}
 
+		if len(state.pyFStringStack) > 0 {
+			if ch == '{' {
+				top := &state.pyFStringStack[len(state.pyFStringStack)-1]
+				if top.braceDepth >= maxTemplateNestingDepth {
+					state.depthExceeded = true
+					*foundAll = false
+					*foundRules = nil
+				} else {
+					top.braceDepth++
+				}
+				i++
+				continue
+			}
+			if ch == '}' {
+				top := &state.pyFStringStack[len(state.pyFStringStack)-1]
+				if top.braceDepth > 0 {
+					top.braceDepth--
+				} else {
+					top.inExpr = false
+				}
+				i++
+				continue
+			}
+			if ch == '#' {
+				// Comment inside Python 3.12+ f-string {...} expression: skip to EOL
+				// without honoring ignore directives or closing outer quotes.
+				break
+			}
+		}
+
+		if len(state.shellSubstStack) > 0 {
+			if ch == '(' {
+				top := &state.shellSubstStack[len(state.shellSubstStack)-1]
+				if top.parenDepth >= maxTemplateNestingDepth {
+					state.depthExceeded = true
+					*foundAll = false
+					*foundRules = nil
+				} else {
+					top.parenDepth++
+				}
+				i++
+				continue
+			}
+			if ch == ')' {
+				top := &state.shellSubstStack[len(state.shellSubstStack)-1]
+				if top.parenDepth > 0 {
+					top.parenDepth--
+				} else {
+					state.shellSubstStack = state.shellSubstStack[:len(state.shellSubstStack)-1]
+					state.activeQuote = quoteDouble
+				}
+				i++
+				continue
+			}
+			if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' || line[i-1] == '(' || line[i-1] == '&' || line[i-1] == '|') {
+				// Shell comment inside $(...): skip to EOL without closing outer quote
+				// or honoring smuggled ignore directives.
+				break
+			}
+		}
+
 		if styles.ansiCSingleQuote && ch == '\\' {
 			if i+1 < len(line) {
 				i += 2
@@ -835,6 +1029,20 @@ func scanLineIgnoreFromIndex(
 			if delim, openEnd, ok := matchCppRawStringStart(line, i); ok {
 				state.inCppRaw = true
 				state.cppRawDelim = delim
+				i = openEnd
+				continue
+			}
+		}
+
+		if styles.pythonFString {
+			if delim, openEnd, ok := matchPythonFStringStart(line, i); ok {
+				if len(state.pyFStringStack) >= maxTemplateNestingDepth {
+					state.depthExceeded = true
+					*foundAll = false
+					*foundRules = nil
+				} else {
+					state.pyFStringStack = append(state.pyFStringStack, pyFStringFrame{delim: delim, inExpr: false, braceDepth: 0})
+				}
 				i = openEnd
 				continue
 			}
