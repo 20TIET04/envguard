@@ -542,6 +542,23 @@ func buildManagedHookBodyFromQuoted(quotedBin string) string {
 	return strings.Join([]string{
 		"# Installed by envguard",
 		`ENVGUARD_BIN=""`,
+		"if [ -x " + quotedBin + " ]; then",
+		"  ENVGUARD_BIN=" + quotedBin,
+		"elif command -v envguard >/dev/null 2>&1; then",
+		`  ENVGUARD_BIN="envguard"`,
+		"else",
+		`  printf 'envguard: binary not found in PATH or at %s. Install envguard or add it to PATH.\n' ` + quotedBin + " >&2",
+		"  exit 1",
+		"fi",
+		`echo "Running envguard pre-commit scan..."`,
+		`"$ENVGUARD_BIN" scan --staged || exit 1`,
+	}, "\n")
+}
+
+func buildLegacyManagedHookBodyFromQuoted(quotedBin string) string {
+	return strings.Join([]string{
+		"# Installed by envguard",
+		`ENVGUARD_BIN=""`,
 		"if command -v envguard >/dev/null 2>&1; then",
 		`  ENVGUARD_BIN="envguard"`,
 		"elif [ -x " + quotedBin + " ]; then",
@@ -619,10 +636,18 @@ func isEnvguardHookInstalled(content string) bool {
 		return true
 	}
 	lines := strings.Split(body, "\n")
-	if len(lines) == 12 && strings.HasPrefix(lines[4], "elif [ -x ") && strings.HasSuffix(lines[4], " ]; then") {
-		quoted := strings.TrimSuffix(strings.TrimPrefix(lines[4], "elif [ -x "), " ]; then")
-		if isValidSingleQuotedShellArg(quoted) && body == buildManagedHookBodyFromQuoted(quoted) {
-			return true
+	if len(lines) == 12 {
+		if strings.HasPrefix(lines[2], "if [ -x ") && strings.HasSuffix(lines[2], " ]; then") {
+			quoted := strings.TrimSuffix(strings.TrimPrefix(lines[2], "if [ -x "), " ]; then")
+			if isValidSingleQuotedShellArg(quoted) && body == buildManagedHookBodyFromQuoted(quoted) {
+				return true
+			}
+		}
+		if strings.HasPrefix(lines[4], "elif [ -x ") && strings.HasSuffix(lines[4], " ]; then") {
+			quoted := strings.TrimSuffix(strings.TrimPrefix(lines[4], "elif [ -x "), " ]; then")
+			if isValidSingleQuotedShellArg(quoted) && body == buildLegacyManagedHookBodyFromQuoted(quoted) {
+				return true
+			}
 		}
 	}
 	return false

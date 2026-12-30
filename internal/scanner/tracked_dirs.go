@@ -23,7 +23,6 @@ func isTrackedFallbackDir(name string) bool {
 }
 
 type trackedFileMeta struct {
-	fullPath string
 	relPath  string
 	relSlash string
 	size     int64
@@ -171,7 +170,6 @@ func collectTrackedFilesInSkippedDirs(cleanRoot string, rootFS *os.Root, skipped
 			continue
 		}
 		out = append(out, trackedFileMeta{
-			fullPath: filepath.Join(cleanRoot, relPath),
 			relPath:  relPath,
 			relSlash: relSlash,
 			size:     info.Size(),

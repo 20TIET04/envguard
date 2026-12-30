@@ -191,12 +191,12 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 		}
 		if d.IsDir() {
 			if p != cleanRoot {
+				relDir, relErr := filepath.Rel(cleanRoot, p)
+				if relErr != nil {
+					return relErr
+				}
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					if isRepo && isTrackedFallbackDir(d.Name()) {
-						relDir, relErr := filepath.Rel(cleanRoot, p)
-						if relErr != nil {
-							return relErr
-						}
 						hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
 						if gErr != nil {
 							return gErr
@@ -207,7 +207,11 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 					}
 					return filepath.SkipDir
 				}
-				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
+				hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
+				if gErr != nil {
+					return gErr
+				}
+				if hasGit {
 					return filepath.SkipDir
 				}
 			}

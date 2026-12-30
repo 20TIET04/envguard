@@ -174,7 +174,6 @@ func sortFindings(findings []Finding) {
 }
 
 type fileEntry struct {
-	fullPath string
 	relPath  string
 	relSlash string
 	size     int64
@@ -469,12 +468,12 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 
 		if d.IsDir() {
 			if p != cleanRoot {
+				relDir, relErr := filepath.Rel(cleanRoot, p)
+				if relErr != nil {
+					return relErr
+				}
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					if isRepo && isTrackedFallbackDir(d.Name()) {
-						relDir, relErr := filepath.Rel(cleanRoot, p)
-						if relErr != nil {
-							return relErr
-						}
 						hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
 						if gErr != nil {
 							return gErr
@@ -485,7 +484,11 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 					}
 					return filepath.SkipDir
 				}
-				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
+				hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
+				if gErr != nil {
+					return gErr
+				}
+				if hasGit {
 					return filepath.SkipDir
 				}
 			}
@@ -519,7 +522,6 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		entries = append(entries, fileEntry{
-			fullPath: p,
 			relPath:  relPath,
 			relSlash: relSlash,
 			size:     info.Size(),

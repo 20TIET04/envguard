@@ -289,3 +289,20 @@ func TestScanSARIFFileRejectsSymlinksAndWritesAtomically(t *testing.T) {
 		t.Fatalf("EG-RT6-11: --sarif-file clobbered symlink target: %q", string(gotVictim))
 	}
 }
+
+func TestManagedHookPrefersAbsoluteBinaryBeforePATH(t *testing.T) {
+	quoted := shellSingleQuote("/usr/local/bin/envguard")
+	body := buildManagedHookBodyFromQuoted(quoted)
+	idxAbs := strings.Index(body, "if [ -x "+quoted+" ]; then")
+	idxPath := strings.Index(body, "elif command -v envguard")
+	if idxAbs == -1 || idxPath == -1 || idxAbs >= idxPath {
+		t.Fatalf("EG-RT6-12: expected [ -x quotedBin ] before command -v envguard, got:\n%s", body)
+	}
+	if !isEnvguardHookInstalled("#!/bin/sh\n" + body + "\n") {
+		t.Fatalf("expected new managed hook body to be recognized by isEnvguardHookInstalled")
+	}
+	legacy := buildLegacyManagedHookBodyFromQuoted(quoted)
+	if !isEnvguardHookInstalled("#!/bin/sh\n" + legacy + "\n") {
+		t.Fatalf("expected legacy managed hook body to remain recognized by isEnvguardHookInstalled")
+	}
+}
