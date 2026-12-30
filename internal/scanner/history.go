@@ -46,6 +46,9 @@ func ScanHistoryWithOptions(dir string, opts HistoryOptions) ([]Finding, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := validateGitConfigForScan(dotGitInsp); err != nil {
+		return nil, err
+	}
 	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)

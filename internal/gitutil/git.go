@@ -43,14 +43,45 @@ func (l *limitedBuffer) String() string {
 	return l.buf.String()
 }
 
+func withHardenedGitEnv(base []string) []string {
+	overrides := map[string]string{
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_NO_REPLACE_OBJECTS": "1",
+		"GIT_NO_LAZY_FETCH":      "1",
+		"GIT_GRAFT_FILE":         os.DevNull,
+	}
+	env := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			keyCheck := k
+			if runtime.GOOS == "windows" {
+				keyCheck = strings.ToUpper(k)
+			}
+			if _, drop := overrides[keyCheck]; drop {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_GRAFT_FILE="+os.DevNull,
+	)
+	return env
+}
+
 // gitCommand constructs a hardened git invocation that disables repository
-// fsmonitor hooks, external diff/pager helpers, optional index locks, and
-// interactive terminal prompts.
+// fsmonitor hooks, replace objects, grafts, lazy fetches, external diff/pager
+// helpers, optional index locks, and interactive terminal prompts.
 func gitCommand(dir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, 10+len(args))
+	fullArgs := make([]string, 0, 11+len(args))
 	fullArgs = append(fullArgs,
 		"--no-pager",
 		"--no-optional-locks",
+		"--no-replace-objects",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.pager=cat",
 		"-c", "diff.external=",
@@ -58,7 +89,7 @@ func gitCommand(dir string, args ...string) *exec.Cmd {
 	)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.Command("git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = withHardenedGitEnv(os.Environ())
 	return cmd
 }
 

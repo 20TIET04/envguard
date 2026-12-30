@@ -53,6 +53,9 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	if err != nil {
 		return err
 	}
+	if err := scanner.ValidateGitConfigForInit(repoDir); err != nil {
+		return err
+	}
 	if !gitutil.IsGitRepo(repoDir) {
 		if hasDotGit {
 			return fmt.Errorf("security error: .git entry exists at %s but git does not recognize %s as a work tree (possible core.worktree redirection or tampered .git)", dotGitParent, repoDir)

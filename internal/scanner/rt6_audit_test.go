@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -71,6 +72,100 @@ func TestUntrustedGitConfigWorktreeAndReplaceRefs(t *testing.T) {
 			t.Errorf("EG-RT6-01: ScanHistory inside redirected ./empty must fail closed")
 		}
 	})
+
+	t.Run("refs/replace and .git/info/grafts cannot hide historical secrets in ScanHistory", func(t *testing.T) {
+		repo := t.TempDir()
+		runGitScanner(t, repo, "init")
+		runGitScanner(t, repo, "config", "user.email", "test@example.com")
+		runGitScanner(t, repo, "config", "user.name", "Test")
+
+		if err := os.WriteFile(filepath.Join(repo, "leak.txt"), []byte("AWS_ACCESS_KEY_ID="+testAWSKey()+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitScanner(t, repo, "add", "leak.txt")
+		runGitScanner(t, repo, "commit", "-m", "leak")
+		leakSHA := strings.TrimSpace(runGitOutputScanner(t, repo, "rev-parse", "HEAD"))
+
+		if err := os.WriteFile(filepath.Join(repo, "leak.txt"), []byte("clean\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitScanner(t, repo, "add", "leak.txt")
+		runGitScanner(t, repo, "commit", "-m", "clean")
+		cleanSHA := strings.TrimSpace(runGitOutputScanner(t, repo, "rev-parse", "HEAD"))
+
+		runGitScanner(t, repo, "replace", leakSHA, cleanSHA)
+		if err := os.WriteFile(filepath.Join(repo, ".git", "info", "grafts"), []byte(cleanSHA+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		findings, err := ScanHistory(repo, 0)
+		if err != nil {
+			t.Fatalf("ScanHistory failed: %v", err)
+		}
+		if !hasFinding(findings, "leak.txt", "AWS-ACCESS-KEY") {
+			t.Fatalf("EG-RT6-05: expected ScanHistory to find secret despite refs/replace and grafts, got %+v", findings)
+		}
+	})
+
+	t.Run("[include] pointing to external file or FIFO fails closed before invoking git", func(t *testing.T) {
+		repo := t.TempDir()
+		runGitScanner(t, repo, "init")
+		runGitScanner(t, repo, "config", "user.email", "test@example.com")
+		runGitScanner(t, repo, "config", "user.name", "Test")
+
+		extFile := filepath.Join(t.TempDir(), "ext.gitconfig")
+		if err := os.WriteFile(extFile, []byte("[user]\n\tname = Outside\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(repo, ".git", "config")
+		origCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(origCfg, []byte("\n[include] path = "+filepath.ToSlash(extFile)+"\n")...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ScanDir(repo); err == nil {
+			t.Errorf("EG-RT6-05: ScanDir must reject out-of-repo [include]")
+		}
+		if _, err := CheckConfigHygiene(repo); err == nil {
+			t.Errorf("EG-RT6-05: CheckConfigHygiene must reject out-of-repo [include]")
+		}
+		if _, err := ScanStaged(repo); err == nil {
+			t.Errorf("EG-RT6-05: ScanStaged must reject out-of-repo [include]")
+		}
+		if _, err := ScanHistory(repo, 0); err == nil {
+			t.Errorf("EG-RT6-05: ScanHistory must reject out-of-repo [include]")
+		}
+
+		if runtime.GOOS != "windows" {
+			fifoPath := filepath.Join(repo, "trap.fifo")
+			if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Skipf("mkfifo unavailable: %v (%s)", err, out)
+			}
+			if err := os.WriteFile(cfgPath, append(origCfg, []byte("\n[include]\n\tpath = "+filepath.ToSlash(fifoPath)+"\n")...), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ScanDir(repo); err == nil {
+				t.Errorf("EG-RT6-05: ScanDir must reject FIFO [include]")
+			}
+			if err := ValidateGitConfigForInit(repo); err == nil {
+				t.Errorf("EG-RT6-05: ValidateGitConfigForInit must reject FIFO [include]")
+			}
+		}
+	})
+}
+
+func runGitOutputScanner(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return string(out)
 }
 
 func TestScanDirTrackedVenvAndPOSIXBackslashPaths(t *testing.T) {

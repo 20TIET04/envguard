@@ -468,6 +468,10 @@ func resolveIncludeIfHooksPath(dir, scope string) (string, bool) {
 			resolvedInc = filepath.Join(configDir, resolvedInc)
 		}
 
+		if !isBoundedRegularIncludeFile(resolvedInc) {
+			continue
+		}
+
 		fileCmd := gitCommand(dir, "config", "--includes", "--file", resolvedInc, "--get", "core.hooksPath")
 		fileCmd.Stderr = newStderrBuffer()
 		if valOut, fErr := fileCmd.Output(); fErr == nil {
@@ -476,6 +480,22 @@ func resolveIncludeIfHooksPath(dir, scope string) (string, bool) {
 		}
 	}
 	return lastVal, found
+}
+
+const maxIncludeConfigFileBytes = 1 << 20
+
+func isBoundedRegularIncludeFile(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	if info.Size() > maxIncludeConfigFileBytes {
+		return false
+	}
+	return true
 }
 
 func resolveLocalIncludeIfHooksPath(dir string) (string, bool) {

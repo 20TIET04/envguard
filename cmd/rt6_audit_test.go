@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -94,4 +96,97 @@ func TestUntrustedGitConfigWorktreeAndReplaceRefs(t *testing.T) {
 			t.Fatalf("EG-RT6-01: expected rc=%d for scan inside redirected ./empty, got %d (stderr=%q)", ExitCodeError, code, stderr)
 		}
 	})
+
+	t.Run("refs/replace and .git/info/grafts cannot hide secrets in scan --history", func(t *testing.T) {
+		repo := initCmdTestRepo(t)
+		aws := "AKIA" + "1234567890ABCDEF"
+
+		// Commit 1: leak
+		if err := os.WriteFile(filepath.Join(repo, "leak.txt"), []byte("AWS_ACCESS_KEY_ID="+aws+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdTest(t, repo, "add", "leak.txt")
+		runGitCmdTest(t, repo, "commit", "-m", "add leak")
+		leakCommit := strings.TrimSpace(runGitOutput(t, repo, "rev-parse", "HEAD"))
+
+		// Commit 2: remove leak
+		if err := os.WriteFile(filepath.Join(repo, "leak.txt"), []byte("clean\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdTest(t, repo, "add", "leak.txt")
+		runGitCmdTest(t, repo, "commit", "-m", "clean up")
+		cleanCommit := strings.TrimSpace(runGitOutput(t, repo, "rev-parse", "HEAD"))
+
+		// Replace leakCommit with cleanCommit via refs/replace/<leakCommit>.
+		runGitCmdTest(t, repo, "replace", leakCommit, cleanCommit)
+		// Also sever parent via .git/info/grafts.
+		if err := os.WriteFile(filepath.Join(repo, ".git", "info", "grafts"), []byte(cleanCommit+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCLISplit(t, binPath, repo, env, "scan", "--history")
+		if code != ExitCodeFindings {
+			t.Fatalf("EG-RT6-05: expected rc=%d for secret hidden behind refs/replace and grafts, got %d (stdout=%q stderr=%q)", ExitCodeFindings, code, stdout, stderr)
+		}
+	})
+
+	t.Run("[include] pointing to external file or FIFO fails closed before git runs", func(t *testing.T) {
+		repo := initCmdTestRepo(t)
+		extFile := filepath.Join(t.TempDir(), "external.gitconfig")
+		if err := os.WriteFile(extFile, []byte("[user]\n\tname = External\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(repo, ".git", "config")
+		origCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(origCfg, []byte("\n[include]\n\tpath = "+filepath.ToSlash(extFile)+"\n")...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, args := range [][]string{
+			{"scan", "."},
+			{"scan", "--staged"},
+			{"scan", "--history"},
+		} {
+			code, _, stderr := runCLISplit(t, binPath, repo, env, args...)
+			if code != ExitCodeError {
+				t.Fatalf("EG-RT6-05: expected rc=%d for %v with out-of-repo [include], got %d (stderr=%q)", ExitCodeError, args, code, stderr)
+			}
+		}
+
+		if runtime.GOOS != "windows" {
+			fifoPath := filepath.Join(repo, "evil.fifo")
+			if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Skipf("mkfifo unavailable: %v (%s)", err, out)
+			}
+			if err := os.WriteFile(cfgPath, append(origCfg, []byte("\n[include]\n\tpath = "+filepath.ToSlash(fifoPath)+"\n")...), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{
+				{"init"},
+				{"scan", "."},
+				{"scan", "--staged"},
+				{"scan", "--history"},
+			} {
+				code, _, stderr := runCLISplit(t, binPath, repo, env, args...)
+				if code != ExitCodeError {
+					t.Fatalf("EG-RT6-05: expected rc=%d for %v with FIFO [include], got %d (stderr=%q)", ExitCodeError, args, code, stderr)
+				}
+			}
+		}
+	})
+}
+
+func runGitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return string(out)
 }

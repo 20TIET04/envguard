@@ -835,6 +835,9 @@ type stagedBlobJob struct {
 }
 
 func resolveVerifiedGitRepo(cleanRoot string, dotGitInsp *dotGitInspection) (bool, string, error) {
+	if err := validateGitConfigForScan(dotGitInsp); err != nil {
+		return false, "", err
+	}
 	isRepo := gitutil.IsGitRepo(cleanRoot)
 	if !isRepo {
 		if dotGitInsp != nil && (dotGitInsp.atTargetDir || !isPathWithinDir(cleanRoot, dotGitInsp.cleanGitDir)) {
@@ -874,6 +877,9 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 	cleanDir := filepath.Clean(dir)
 	dotGitInsp, err := discoverDotGit(cleanDir)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateGitConfigForScan(dotGitInsp); err != nil {
 		return nil, err
 	}
 	repoRoot, err := gitutil.RepoRoot(cleanDir)
