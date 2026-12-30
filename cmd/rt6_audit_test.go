@@ -190,3 +190,57 @@ func runGitOutput(t *testing.T, dir string, args ...string) string {
 	}
 	return string(out)
 }
+
+func TestInitHookBoundedReadAndRootConfinement(t *testing.T) {
+	binPath := buildEnvguardTestBinary(t)
+	env := isolatedGitEnv(t)
+
+	t.Run("rejects oversized pre-commit hook before reading into memory", func(t *testing.T) {
+		repo := initCmdTestRepo(t)
+		hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
+		oversized := make([]byte, maxExistingHookBytes+1)
+		for i := range oversized {
+			oversized[i] = 'a'
+		}
+		if err := os.WriteFile(hookPath, oversized, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		code, _, stderr := runCLISplit(t, binPath, repo, env, "init", "--force")
+		if code != ExitCodeError {
+			t.Fatalf("EG-RT6-10: expected rc=%d for oversized pre-commit hook, got %d (stderr=%q)", ExitCodeError, code, stderr)
+		}
+		if !strings.Contains(stderr, "exceeds") {
+			t.Fatalf("EG-RT6-10: expected size limit error, got stderr=%q", stderr)
+		}
+	})
+
+	t.Run("does not follow symlinked pre-commit.bak on --force backup", func(t *testing.T) {
+		repo := initCmdTestRepo(t)
+		hooksDir := filepath.Join(repo, ".git", "hooks")
+		hookPath := filepath.Join(hooksDir, "pre-commit")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho old\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		victimFile := filepath.Join(t.TempDir(), "victim.txt")
+		if err := os.WriteFile(victimFile, []byte("DO NOT OVERWRITE"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimFile, filepath.Join(hooksDir, "pre-commit.bak")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		code, stdout, stderr := runCLISplit(t, binPath, repo, env, "init", "--force")
+		if code != ExitCodeOK {
+			t.Fatalf("expected init --force to succeed by choosing timestamped backup, got rc=%d (stdout=%q stderr=%q)", code, stdout, stderr)
+		}
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "DO NOT OVERWRITE" {
+			t.Fatalf("EG-RT6-10: symlinked pre-commit.bak target was clobbered: %q", string(gotVictim))
+		}
+	})
+}
