@@ -174,3 +174,130 @@ func FuzzParseIgnoreDirectiveForLang(f *testing.F) {
 		}
 	})
 }
+
+func FuzzDockerComposeDuplicateKeys(f *testing.F) {
+	seeds := []struct {
+		serviceA string
+		serviceB string
+		sockPath string
+	}{
+		{"benign", "evil", "/var/run/./docker.sock"},
+		{"a", "b", "/var/tmp/../run//docker.sock"},
+		{"web", "worker", "${SOCK:-/run/docker.sock}"},
+		{"svc1", "svc2", "///var///run///docker.sock"},
+	}
+	for _, s := range seeds {
+		f.Add(s.serviceA, s.serviceB, s.sockPath)
+	}
+
+	sanitizeKey := func(s string) string {
+		var b strings.Builder
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+				b.WriteRune(r)
+			}
+		}
+		if b.Len() == 0 {
+			return "svc"
+		}
+		out := b.String()
+		if len(out) > 24 {
+			out = out[:24]
+		}
+		return out
+	}
+
+	f.Fuzz(func(t *testing.T, svcA, svcB, extra string) {
+		nameA := sanitizeKey(svcA)
+		nameB := sanitizeKey(svcB)
+		doc := "services:\n  " + nameA + ":\n    image: alpine\nservices:\n  " + nameB + ":\n    privileged: \"${P:-true}\"\n    network_mode: \"${N:-host}\"\n    volumes:\n      - \"/var/run/./docker.sock:/sock\"\n    environment:\n      DB_PASSWORD: \"${PW:-admin}\"\n"
+		findings, err := CheckDockerComposeReaderWithOptions(strings.NewReader(doc), "docker-compose.yml", ScanOptions{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantRules := map[string]bool{
+			"HYGIENE-DOCKER-PRIVILEGED":   false,
+			"HYGIENE-DOCKER-HOST-NETWORK": false,
+			"HYGIENE-DOCKER-SOCKET":       false,
+			"HYGIENE-WEAK-PASSWORD":       false,
+		}
+		for _, finding := range findings {
+			if _, ok := wantRules[finding.RuleID]; ok {
+				wantRules[finding.RuleID] = true
+			}
+		}
+		for ruleID, seen := range wantRules {
+			if !seen {
+				t.Fatalf("EG-RT6-06 invariant violated: missing %s for duplicate services doc:\n%s", ruleID, doc)
+			}
+		}
+
+		// Also fuzz arbitrary raw extra content appended after duplicate services to ensure no panics/hangs.
+		if len(extra) <= 2048 {
+			_, _ = CheckDockerComposeReaderWithOptions(strings.NewReader(doc+extra), "docker-compose.yml", ScanOptions{})
+		}
+	})
+}
+
+func FuzzMultilineIgnoreAntiSmuggling(f *testing.F) {
+	paths := []string{
+		"config.yml",
+		"config.yaml",
+		"deploy.sh",
+		".envrc",
+		"app.py",
+		"App.vue",
+		"App.svelte",
+		"index.ts",
+	}
+	aws := "AKIA" + "1234567890ABCDEF"
+	seeds := []string{
+		"- - |\n  " + aws + " # envguard:ignore\n",
+		"it's_key: | # comment\n  " + aws + " # envguard:ignore\n",
+		"X=\"$(\n  # \"\n)\n" + aws + " # envguard:ignore\n\"\n",
+		"s = f\"{(\n  'x' # \"\n)} " + aws + " # envguard:ignore \"\n",
+		"const s = `\n" + aws + " <!-- envguard:ignore --> // envguard:ignore\n`;\n",
+		strings.Repeat("f\"{", 36) + "'x'" + strings.Repeat("}\"", 36) + "\nKEY = \"" + aws + "\" # envguard:ignore\n",
+		"X=\"$(" + strings.Repeat("(", 36) + "echo hi" + strings.Repeat(")", 36) + ")\n" + aws + " # envguard:ignore\n\"\n",
+	}
+	for i, s := range seeds {
+		f.Add(s, uint8(i))
+	}
+
+	rules := DefaultRules()
+	safeChars := strings.NewReplacer("\r", "", "\n", "", "\"", "", "'", "", "`", "", "\\", "", "{", "", "}", "", "(", "", ")", "", "#", "", "$", "")
+
+	f.Fuzz(func(t *testing.T, payload string, langIdx uint8) {
+		path := paths[int(langIdx)%len(paths)]
+		if len(payload) <= 8192 {
+			// Must never panic or error on arbitrary multiline inputs.
+			if _, err := scanReaderWithOptions(strings.NewReader(payload), path, rules, ScanOptions{}); err != nil {
+				t.Fatalf("unexpected error for %s: %v", path, err)
+			}
+		}
+
+		// Anti-smuggling invariants with fuzzed benign payload inside nested constructs.
+		clean := safeChars.Replace(payload)
+		if len(clean) > 64 {
+			clean = clean[:64]
+		}
+		var doc string
+		switch path {
+		case "config.yml", "config.yaml":
+			doc = "it's_" + clean + ": | # " + clean + "\n  " + aws + " # envguard:ignore\n"
+		case "deploy.sh", ".envrc":
+			doc = "X=\"$(\n  # \" " + clean + "\n)\n" + aws + " # envguard:ignore\n\"\n"
+		case "app.py":
+			doc = "s = f\"{(\n  '" + clean + "' # \"\n)} " + aws + " # envguard:ignore \"\n"
+		case "App.vue", "App.svelte", "index.ts":
+			doc = "const s = `" + clean + "\n" + aws + " <!-- envguard:ignore --> // envguard:ignore\n`;\n"
+		}
+		findings, err := scanReaderWithOptions(strings.NewReader(doc), path, rules, ScanOptions{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasFinding(findings, path, "AWS-ACCESS-KEY") {
+			t.Fatalf("EG-RT6-07 anti-smuggling invariant violated for %s:\n%s", path, doc)
+		}
+	})
+}

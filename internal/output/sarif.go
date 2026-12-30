@@ -1,7 +1,11 @@
 package output
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -195,4 +199,75 @@ func WriteSARIF(w io.Writer, findings []scanner.Finding, version string) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(log)
+}
+
+// WriteSARIFFile writes SARIF 2.1.0 output atomically to a regular file,
+// rejecting symlinked paths, symlinked ancestor directories, and non-regular
+// targets (FIFOs, devices, directories).
+func WriteSARIFFile(path string, findings []scanner.Finding, version string) error {
+	if err := scanner.RejectSymlinkOutputPath(path); err != nil {
+		return err
+	}
+	cleanPath := filepath.Clean(path)
+
+	var buf bytes.Buffer
+	if err := WriteSARIF(&buf, findings, version); err != nil {
+		return fmt.Errorf("failed to encode sarif: %w", err)
+	}
+
+	dir := filepath.Dir(cleanPath)
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("failed to open output directory for %s: %w", path, err)
+	}
+	defer dirRoot.Close()
+
+	var tmpName string
+	var tmpFile *os.File
+	for attempt := 0; attempt < 16; attempt++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return fmt.Errorf("failed to generate temporary sarif filename: %w", err)
+		}
+		candidate := ".envguard-sarif." + hex.EncodeToString(rnd[:]) + ".tmp"
+		f, err := dirRoot.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			tmpName = candidate
+			tmpFile = f
+			break
+		}
+		if !os.IsExist(err) {
+			return fmt.Errorf("failed to write sarif to %s: %w", path, err)
+		}
+	}
+	if tmpFile == nil {
+		return fmt.Errorf("failed to write sarif to %s: temporary filename collision", path)
+	}
+
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = dirRoot.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write sarif to %s: %w", path, err)
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to set permissions on sarif %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close sarif %s: %w", path, err)
+	}
+	if err := scanner.RejectSymlinkOutputPath(path); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(dir, tmpName), cleanPath); err != nil {
+		return fmt.Errorf("failed to write sarif to %s: %w", path, err)
+	}
+	cleanup = false
+	return nil
 }

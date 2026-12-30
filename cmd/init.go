@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -49,10 +51,17 @@ func installPreCommitHook(repoDir string, force bool, out, errOut io.Writer) err
 }
 
 func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errOut io.Writer) error {
-	if err := scanner.ValidateDotGit(repoDir); err != nil {
+	dotGitParent, hasDotGit, err := scanner.DiscoverDotGitParent(repoDir)
+	if err != nil {
+		return err
+	}
+	if err := scanner.ValidateGitConfigForInit(repoDir); err != nil {
 		return err
 	}
 	if !gitutil.IsGitRepo(repoDir) {
+		if hasDotGit {
+			return fmt.Errorf("security error: .git entry exists at %s but git does not recognize %s as a work tree (possible core.worktree redirection or tampered .git)", dotGitParent, repoDir)
+		}
 		return fmt.Errorf("current directory is not a git repository (run 'git init' first)")
 	}
 
@@ -62,6 +71,17 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	}
 	if err := scanner.ValidateDotGit(repoRoot); err != nil {
 		return err
+	}
+
+	containmentRoot := repoRoot
+	if hasDotGit {
+		containmentRoot = dotGitParent
+		if !scanner.SameDirectory(repoRoot, dotGitParent) {
+			if !opts.allowGlobal {
+				return fmt.Errorf("refusing to install hook: core.worktree redirects repository root to %q away from .git parent directory %q; pass --allow-global to override", repoRoot, dotGitParent)
+			}
+			fmt.Fprintf(errOut, "warning: core.worktree redirects repository root to %q away from .git parent directory %q\n", sanitize.TerminalText(repoRoot), sanitize.TerminalText(dotGitParent))
+		}
 	}
 
 	localHooks, hasLocal := gitutil.LocalHooksPath(repoDir)
@@ -79,10 +99,10 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	}
 
 	trustedCommonDir := ""
-	if isHooksDirContained(commonDir, repoRoot, "") {
+	if isHooksDirContained(commonDir, containmentRoot, "") {
 		trustedCommonDir = commonDir
 	} else {
-		wtCommonDir, isWT, wtErr := scanner.VerifiedWorktreeCommonDir(repoRoot)
+		wtCommonDir, isWT, wtErr := scanner.VerifiedWorktreeCommonDir(containmentRoot)
 		if wtErr != nil {
 			return wtErr
 		}
@@ -116,7 +136,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
-	contained := isHooksDirContained(absHooksDir, repoRoot, trustedCommonDir)
+	contained := isHooksDirContained(absHooksDir, containmentRoot, trustedCommonDir)
 	localTilde := hasLocal && strings.HasPrefix(strings.TrimSpace(localHooks), "~")
 
 	if !contained || localTilde {
@@ -129,9 +149,9 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 				localEscapes = true
 			} else if localIsRelative {
 				resolvedLocal := filepath.Join(repoRoot, cleanLocal)
-				localEscapes = !isHooksDirContained(resolvedLocal, repoRoot, trustedCommonDir)
+				localEscapes = !isHooksDirContained(resolvedLocal, containmentRoot, trustedCommonDir)
 			} else {
-				localEscapes = !isHooksDirContained(cleanLocal, repoRoot, trustedCommonDir)
+				localEscapes = !isHooksDirContained(cleanLocal, containmentRoot, trustedCommonDir)
 			}
 		}
 
@@ -177,8 +197,14 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 		return err
 	}
 
+	hooksRoot, err := os.OpenRoot(absHooksDir)
+	if err != nil {
+		return fmt.Errorf("failed to open hooks directory: %w", err)
+	}
+	defer hooksRoot.Close()
+
 	hookPath := filepath.Join(absHooksDir, "pre-commit")
-	if info, statErr := os.Lstat(hookPath); statErr == nil {
+	if info, statErr := hooksRoot.Lstat("pre-commit"); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("security error: refusing to modify symlinked pre-commit hook at %s", hookPath)
 		}
@@ -186,14 +212,14 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 			return fmt.Errorf("security error: refusing to modify non-regular pre-commit hook at %s", hookPath)
 		}
 
-		existing, readErr := os.ReadFile(hookPath)
+		existing, readErr := readBoundedHookInRoot(hooksRoot, "pre-commit", hookPath, info)
 		if readErr != nil {
-			return fmt.Errorf("failed to read existing pre-commit hook: %w", readErr)
+			return readErr
 		}
 
 		if !opts.force && isEnvguardHookInstalled(string(existing)) {
 			if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
-				if err := writeHookAtomically(absHooksDir, hookPath, existing); err != nil {
+				if err := writeHookAtomicallyInRoot(hooksRoot, absHooksDir, hookPath, existing); err != nil {
 					return fmt.Errorf("envguard pre-commit hook at %s is not executable and chmod failed: %w", hookPath, err)
 				}
 				fmt.Fprintf(out, "! envguard pre-commit hook at %s was not executable; restored permissions (0755)\n", sanitize.TerminalText(hookPath))
@@ -210,7 +236,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 			return fmt.Errorf("a pre-commit hook already exists at %s (use --force to overwrite)", hookPath)
 		}
 
-		backupPath, backupErr := backupExistingHook(hookPath, existing, info.Mode().Perm())
+		backupPath, backupErr := backupExistingHookInRoot(hooksRoot, absHooksDir, existing, info.Mode().Perm())
 		if backupErr != nil {
 			return backupErr
 		}
@@ -228,7 +254,7 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 
 	script := shebang + "\n" + buildManagedHookBody(fallbackBin) + "\n"
 
-	if err := writeHookAtomically(absHooksDir, hookPath, []byte(script)); err != nil {
+	if err := writeHookAtomicallyInRoot(hooksRoot, absHooksDir, hookPath, []byte(script)); err != nil {
 		return err
 	}
 
@@ -236,16 +262,73 @@ func installPreCommitHookWithOptions(repoDir string, opts initOptions, out, errO
 	return nil
 }
 
-func writeHookAtomically(hooksDir, hookPath string, content []byte) error {
-	tmpFile, err := os.CreateTemp(hooksDir, ".pre-commit.envguard.*.tmp")
-	if err != nil {
-		return fmt.Errorf("failed to create temporary pre-commit hook: %w", err)
+const maxExistingHookBytes = 1 << 20 // 1 MiB
+
+func readBoundedHookInRoot(hooksRoot *os.Root, name, displayPath string, lstatInfo os.FileInfo) ([]byte, error) {
+	if lstatInfo.Size() > maxExistingHookBytes {
+		return nil, fmt.Errorf("security error: existing pre-commit hook at %s exceeds %d byte limit (%d bytes)", displayPath, maxExistingHookBytes, lstatInfo.Size())
 	}
-	tmpPath := tmpFile.Name()
+	f, err := hooksRoot.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read existing pre-commit hook: %w", err)
+	}
+	defer f.Close()
+
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat existing pre-commit hook: %w", err)
+	}
+	if !fdInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("security error: refusing to read non-regular pre-commit hook at %s", displayPath)
+	}
+	if !os.SameFile(lstatInfo, fdInfo) {
+		return nil, fmt.Errorf("security error: pre-commit hook changed during inspection at %s", displayPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxExistingHookBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read existing pre-commit hook: %w", err)
+	}
+	if int64(len(data)) > maxExistingHookBytes {
+		return nil, fmt.Errorf("security error: existing pre-commit hook at %s exceeds %d byte limit", displayPath, maxExistingHookBytes)
+	}
+	return data, nil
+}
+
+func randomHexSuffix(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func writeHookAtomicallyInRoot(hooksRoot *os.Root, absHooksDir, hookPath string, content []byte) error {
+	var tmpName string
+	var tmpFile *os.File
+	for attempt := 0; attempt < 16; attempt++ {
+		suffix, err := randomHexSuffix(8)
+		if err != nil {
+			return fmt.Errorf("failed to generate temporary hook filename: %w", err)
+		}
+		candidate := ".pre-commit.envguard." + suffix + ".tmp"
+		f, err := hooksRoot.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+		if err == nil {
+			tmpName = candidate
+			tmpFile = f
+			break
+		}
+		if !os.IsExist(err) {
+			return fmt.Errorf("failed to create temporary pre-commit hook: %w", err)
+		}
+	}
+	if tmpFile == nil {
+		return fmt.Errorf("failed to create temporary pre-commit hook: too many collisions")
+	}
+
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = hooksRoot.Remove(tmpName)
 		}
 	}()
 
@@ -260,7 +343,17 @@ func writeHookAtomically(hooksDir, hookPath string, content []byte) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary pre-commit hook: %w", err)
 	}
-	if err := os.Rename(tmpPath, hookPath); err != nil {
+	if err := rejectSymlinkHooksDir(absHooksDir); err != nil {
+		return err
+	}
+	if info, err := hooksRoot.Lstat("pre-commit"); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("security error: refusing to overwrite non-regular pre-commit hook at %s", hookPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to verify pre-commit hook before rename: %w", err)
+	}
+	if err := os.Rename(filepath.Join(absHooksDir, tmpName), hookPath); err != nil {
 		return fmt.Errorf("failed to install pre-commit hook atomically: %w", err)
 	}
 	cleanup = false
@@ -449,6 +542,23 @@ func buildManagedHookBodyFromQuoted(quotedBin string) string {
 	return strings.Join([]string{
 		"# Installed by envguard",
 		`ENVGUARD_BIN=""`,
+		"if [ -x " + quotedBin + " ]; then",
+		"  ENVGUARD_BIN=" + quotedBin,
+		"elif command -v envguard >/dev/null 2>&1; then",
+		`  ENVGUARD_BIN="envguard"`,
+		"else",
+		`  printf 'envguard: binary not found in PATH or at %s. Install envguard or add it to PATH.\n' ` + quotedBin + " >&2",
+		"  exit 1",
+		"fi",
+		`echo "Running envguard pre-commit scan..."`,
+		`"$ENVGUARD_BIN" scan --staged || exit 1`,
+	}, "\n")
+}
+
+func buildLegacyManagedHookBodyFromQuoted(quotedBin string) string {
+	return strings.Join([]string{
+		"# Installed by envguard",
+		`ENVGUARD_BIN=""`,
 		"if command -v envguard >/dev/null 2>&1; then",
 		`  ENVGUARD_BIN="envguard"`,
 		"elif [ -x " + quotedBin + " ]; then",
@@ -477,27 +587,35 @@ func buildManagedHookBody(fallbackBin string) string {
 	return buildManagedHookBodyFromQuoted(shellSingleQuote(fallbackBin))
 }
 
-func backupExistingHook(hookPath string, data []byte, perm os.FileMode) (string, error) {
+func backupExistingHookInRoot(hooksRoot *os.Root, absHooksDir string, data []byte, perm os.FileMode) (string, error) {
 	if perm == 0 {
 		perm = 0644
 	}
-	backupPath := hookPath + ".bak"
-	if _, err := os.Lstat(backupPath); err == nil {
-		backupPath = fmt.Sprintf("%s.bak.%d", hookPath, time.Now().UnixNano())
+	candidates := []string{"pre-commit.bak"}
+	for i := 0; i < 8; i++ {
+		candidates = append(candidates, fmt.Sprintf("pre-commit.bak.%d", time.Now().UnixNano()+int64(i)))
 	}
-	f, err := os.OpenFile(backupPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return "", fmt.Errorf("failed to back up existing hook: %w", err)
+	for _, backupName := range candidates {
+		f, err := hooksRoot.OpenFile(backupName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", fmt.Errorf("failed to back up existing hook: %w", err)
+		}
+		_, writeErr := f.Write(data)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = hooksRoot.Remove(backupName)
+			return "", fmt.Errorf("failed to back up existing hook: %w", writeErr)
+		}
+		if closeErr != nil {
+			_ = hooksRoot.Remove(backupName)
+			return "", fmt.Errorf("failed to back up existing hook: %w", closeErr)
+		}
+		return filepath.Join(absHooksDir, backupName), nil
 	}
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return "", fmt.Errorf("failed to back up existing hook: %w", writeErr)
-	}
-	if closeErr != nil {
-		return "", fmt.Errorf("failed to back up existing hook: %w", closeErr)
-	}
-	return backupPath, nil
+	return "", fmt.Errorf("failed to back up existing hook: backup filename collision")
 }
 
 // isEnvguardHookInstalled returns true only if the hook exactly matches an
@@ -518,10 +636,18 @@ func isEnvguardHookInstalled(content string) bool {
 		return true
 	}
 	lines := strings.Split(body, "\n")
-	if len(lines) == 12 && strings.HasPrefix(lines[4], "elif [ -x ") && strings.HasSuffix(lines[4], " ]; then") {
-		quoted := strings.TrimSuffix(strings.TrimPrefix(lines[4], "elif [ -x "), " ]; then")
-		if isValidSingleQuotedShellArg(quoted) && body == buildManagedHookBodyFromQuoted(quoted) {
-			return true
+	if len(lines) == 12 {
+		if strings.HasPrefix(lines[2], "if [ -x ") && strings.HasSuffix(lines[2], " ]; then") {
+			quoted := strings.TrimSuffix(strings.TrimPrefix(lines[2], "if [ -x "), " ]; then")
+			if isValidSingleQuotedShellArg(quoted) && body == buildManagedHookBodyFromQuoted(quoted) {
+				return true
+			}
+		}
+		if strings.HasPrefix(lines[4], "elif [ -x ") && strings.HasSuffix(lines[4], " ]; then") {
+			quoted := strings.TrimSuffix(strings.TrimPrefix(lines[4], "elif [ -x "), " ]; then")
+			if isValidSingleQuotedShellArg(quoted) && body == buildLegacyManagedHookBodyFromQuoted(quoted) {
+				return true
+			}
 		}
 	}
 	return false

@@ -92,7 +92,7 @@ func (s *warnSink) warnf(format string, args ...any) {
 
 var (
 	ignoreDirectivePattern = regexp.MustCompile(`(?i)^envguard:ignore(?::([A-Za-z0-9_,-]+))?(?:\s+.*)?$`)
-	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^-)\s*(?:(?:![^\s]+|&[^\s]+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?\s*$`)
+	yamlBlockScalarPattern = regexp.MustCompile(`(?::|^(?:-\s+)*-)\s*(?:(?:![^\s]+|&[^\s]+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?\s*$`)
 )
 
 type ScanOptions struct {
@@ -174,7 +174,6 @@ func sortFindings(findings []Finding) {
 }
 
 type fileEntry struct {
-	fullPath string
 	relPath  string
 	relSlash string
 	size     int64
@@ -419,7 +418,8 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		return findings, scanErr
 	}
 
-	if err := rejectSymlinkDotGit(cleanRoot); err != nil {
+	dotGitInsp, err := discoverDotGit(cleanRoot)
+	if err != nil {
 		return nil, err
 	}
 
@@ -429,25 +429,21 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	}
 	defer rootFS.Close()
 
+	isRepo, repoRoot, repoErr := resolveVerifiedGitRepo(cleanRoot, dotGitInsp)
+	if repoErr != nil {
+		return nil, repoErr
+	}
+
 	var findings []Finding
 	var scanErrs []error
 
 	matcher := &IgnoreMatcher{}
 	if !opts.NoIgnore {
 		var mErr error
-		matcher, mErr = loadIgnoreMatcherInRootWithWarn(rootFS, cleanRoot, sink)
+		matcher, mErr = loadDirIgnoreMatcher(cleanRoot, rootFS, isRepo, repoRoot, sink)
 		if mErr != nil {
 			scanErrs = append(scanErrs, mErr)
 			matcher = &IgnoreMatcher{}
-		}
-	}
-
-	isRepo := gitutil.IsGitRepo(cleanRoot)
-	if isRepo {
-		if repoRoot, rErr := gitutil.RepoRoot(cleanRoot); rErr == nil {
-			if err := rejectSymlinkDotGit(repoRoot); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -472,12 +468,12 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 
 		if d.IsDir() {
 			if p != cleanRoot {
+				relDir, relErr := filepath.Rel(cleanRoot, p)
+				if relErr != nil {
+					return relErr
+				}
 				if shouldSkipWalkDir(d.Name(), isRepo) {
 					if isRepo && isTrackedFallbackDir(d.Name()) {
-						relDir, relErr := filepath.Rel(cleanRoot, p)
-						if relErr != nil {
-							return relErr
-						}
 						hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
 						if gErr != nil {
 							return gErr
@@ -488,7 +484,11 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 					}
 					return filepath.SkipDir
 				}
-				if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
+				hasGit, gErr := hasNestedGitInRoot(rootFS, relDir)
+				if gErr != nil {
+					return gErr
+				}
+				if hasGit {
 					return filepath.SkipDir
 				}
 			}
@@ -522,7 +522,6 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 		}
 
 		entries = append(entries, fileEntry{
-			fullPath: p,
 			relPath:  relPath,
 			relSlash: relSlash,
 			size:     info.Size(),
@@ -837,6 +836,34 @@ type stagedBlobJob struct {
 	targets []stagedTarget
 }
 
+func resolveVerifiedGitRepo(cleanRoot string, dotGitInsp *dotGitInspection) (bool, string, error) {
+	if err := validateGitConfigForScan(dotGitInsp); err != nil {
+		return false, "", err
+	}
+	isRepo := gitutil.IsGitRepo(cleanRoot)
+	if !isRepo {
+		if dotGitInsp != nil && (dotGitInsp.atTargetDir || !isPathWithinDir(cleanRoot, dotGitInsp.cleanGitDir)) {
+			return false, "", fmt.Errorf("security error: .git entry exists at %s but git does not recognize %s as a work tree (possible core.worktree redirection or tampered .git)", dotGitInsp.parentDir, cleanRoot)
+		}
+		return false, "", nil
+	}
+
+	repoRoot, err := gitutil.RepoRoot(cleanRoot)
+	if err != nil {
+		return false, "", fmt.Errorf("failed to resolve git repository root for %s: %w", cleanRoot, err)
+	}
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return false, "", err
+	}
+	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return false, "", err
+	}
+	if err := validateRepoRootAgainstDotGit(repoRoot, dotGitInsp); err != nil {
+		return false, "", err
+	}
+	return true, repoRoot, nil
+}
+
 // ScanStagedWithOptions scans only content currently staged in the Git index,
 // decoupled from unstaged working-directory files.
 func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
@@ -850,14 +877,24 @@ func ScanStagedWithOptions(dir string, opts ScanOptions) ([]Finding, error) {
 		return nil, err
 	}
 	cleanDir := filepath.Clean(dir)
-	if err := rejectSymlinkDotGit(cleanDir); err != nil {
+	dotGitInsp, err := discoverDotGit(cleanDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateGitConfigForScan(dotGitInsp); err != nil {
 		return nil, err
 	}
 	repoRoot, err := gitutil.RepoRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
+	if _, err := rejectSymlinkTarget(repoRoot, false); err != nil {
+		return nil, err
+	}
 	if err := rejectSymlinkDotGit(repoRoot); err != nil {
+		return nil, err
+	}
+	if err := validateRepoRootAgainstDotGit(repoRoot, dotGitInsp); err != nil {
 		return nil, err
 	}
 
@@ -1080,11 +1117,23 @@ func stripYAMLTrailingComment(line string) string {
 			continue
 		}
 		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
+			if inSingle {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			} else if yamlQuoteCanStart(line, i) {
+				inSingle = true
+			}
 			continue
 		}
 		if ch == '"' && !inSingle {
-			inDouble = !inDouble
+			if inDouble {
+				inDouble = false
+			} else if yamlQuoteCanStart(line, i) {
+				inDouble = true
+			}
 			continue
 		}
 		if !inSingle && !inDouble && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {

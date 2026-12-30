@@ -15,6 +15,7 @@ import (
 var trackedFallbackDirs = map[string]bool{
 	"node_modules": true,
 	"vendor":       true,
+	".venv":        true,
 }
 
 func isTrackedFallbackDir(name string) bool {
@@ -22,7 +23,6 @@ func isTrackedFallbackDir(name string) bool {
 }
 
 type trackedFileMeta struct {
-	fullPath string
 	relPath  string
 	relSlash string
 	size     int64
@@ -40,7 +40,10 @@ func hasNestedGitInRoot(rootFS *os.Root, relDir string) (bool, error) {
 }
 
 func isValidRelativeTrackedPath(relSlash string) bool {
-	if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.ContainsRune(relSlash, '\\') {
+	if relSlash == "" || strings.HasPrefix(relSlash, "/") {
+		return false
+	}
+	if os.PathSeparator == '\\' && strings.ContainsRune(relSlash, '\\') {
 		return false
 	}
 	clean := path.Clean(relSlash)
@@ -90,8 +93,14 @@ func hasSymlinkOrNestedGitInParents(rootFS *os.Root, relSlash string, dirCache m
 	return false, nil
 }
 
-func isUnderSkippedDir(relSlash string, prefixes []string) bool {
+func isUnderSkippedDir(relSlash string, prefixes []string, ignoreCase bool) bool {
 	for _, p := range prefixes {
+		if ignoreCase {
+			if len(relSlash) > len(p) && relSlash[len(p)] == '/' && strings.EqualFold(relSlash[:len(p)], p) {
+				return true
+			}
+			continue
+		}
 		if strings.HasPrefix(relSlash, p+"/") {
 			return true
 		}
@@ -118,6 +127,7 @@ func collectTrackedFilesInSkippedDirs(cleanRoot string, rootFS *os.Root, skipped
 	}
 	sort.Strings(prefixes)
 
+	ignoreCase := gitutil.IsIgnoreCase(cleanRoot)
 	trackedSet, err := gitutil.TrackedFilesInDirs(cleanRoot, prefixes)
 	if err != nil {
 		return nil, []error{err}
@@ -136,7 +146,7 @@ func collectTrackedFilesInSkippedDirs(cleanRoot string, rootFS *os.Root, skipped
 	var out []trackedFileMeta
 	var errs []error
 	for _, relSlash := range paths {
-		if !isValidRelativeTrackedPath(relSlash) || !isUnderSkippedDir(relSlash, prefixes) {
+		if !isValidRelativeTrackedPath(relSlash) || !isUnderSkippedDir(relSlash, prefixes, ignoreCase) {
 			continue
 		}
 		skipParent, pErr := hasSymlinkOrNestedGitInParents(rootFS, relSlash, dirCache)
@@ -160,7 +170,6 @@ func collectTrackedFilesInSkippedDirs(cleanRoot string, rootFS *os.Root, skipped
 			continue
 		}
 		out = append(out, trackedFileMeta{
-			fullPath: filepath.Join(cleanRoot, relPath),
 			relPath:  relPath,
 			relSlash: relSlash,
 			size:     info.Size(),

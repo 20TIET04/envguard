@@ -55,6 +55,36 @@ func TestTerminalText(t *testing.T) {
 			input:    "a\x00b\x07c",
 			expected: `a\x00b\x07c`,
 		},
+		{
+			name:     "unterminated OSC preserves suffix",
+			input:    "evil\x1b]secret.env",
+			expected: `evil\x1b]secret.env`,
+		},
+		{
+			name:     "unterminated DCS preserves suffix",
+			input:    "evil\x1bPsecret.env",
+			expected: `evil\x1bPsecret.env`,
+		},
+		{
+			name:     "unterminated CSI preserves suffix",
+			input:    "evil\x1b[31",
+			expected: `evil\x1b[31`,
+		},
+		{
+			name:     "unterminated 0x9b CSI preserves suffix",
+			input:    "evil\u009b31",
+			expected: `evil\u009b31`,
+		},
+		{
+			name:     "0x9b followed by non-parameter byte preserves suffix",
+			input:    "evil\u009b\nsecret.env",
+			expected: `evil\u009b\nsecret.env`,
+		},
+		{
+			name:     "unicode Cf format runes escaped (ZWJ, ZWS, RLM, BOM, tag)",
+			input:    "a\u200bb\u200dc\u200fd\ufeffe\U000e0041f",
+			expected: `a\u200bb\u200dc\u200fd\ufeffe\U000e0041f`,
+		},
 	}
 
 	for _, tc := range tests {

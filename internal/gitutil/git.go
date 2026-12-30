@@ -43,14 +43,45 @@ func (l *limitedBuffer) String() string {
 	return l.buf.String()
 }
 
+func withHardenedGitEnv(base []string) []string {
+	overrides := map[string]string{
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_NO_REPLACE_OBJECTS": "1",
+		"GIT_NO_LAZY_FETCH":      "1",
+		"GIT_GRAFT_FILE":         os.DevNull,
+	}
+	env := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			keyCheck := k
+			if runtime.GOOS == "windows" {
+				keyCheck = strings.ToUpper(k)
+			}
+			if _, drop := overrides[keyCheck]; drop {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_GRAFT_FILE="+os.DevNull,
+	)
+	return env
+}
+
 // gitCommand constructs a hardened git invocation that disables repository
-// fsmonitor hooks, external diff/pager helpers, optional index locks, and
-// interactive terminal prompts.
+// fsmonitor hooks, replace objects, grafts, lazy fetches, external diff/pager
+// helpers, optional index locks, and interactive terminal prompts.
 func gitCommand(dir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, 10+len(args))
+	fullArgs := make([]string, 0, 11+len(args))
 	fullArgs = append(fullArgs,
 		"--no-pager",
 		"--no-optional-locks",
+		"--no-replace-objects",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.pager=cat",
 		"-c", "diff.external=",
@@ -58,7 +89,7 @@ func gitCommand(dir string, args ...string) *exec.Cmd {
 	)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.Command("git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = withHardenedGitEnv(os.Environ())
 	return cmd
 }
 
@@ -77,7 +108,11 @@ func RepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to find git root: %w", err)
 	}
-	p := filepath.FromSlash(strings.TrimSpace(string(out)))
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return "", fmt.Errorf("failed to find git root: empty output")
+	}
+	p := filepath.FromSlash(raw)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}
@@ -750,29 +785,67 @@ func TrackedFiles(dir string, relPaths []string) (map[string]bool, error) {
 	return tracked, nil
 }
 
+// IsIgnoreCase reports whether git core.ignorecase is enabled for dir.
+func IsIgnoreCase(dir string) bool {
+	cmd := gitCommand(dir, "config", "--bool", "--get", "core.ignorecase")
+	cmd.Stderr = newStderrBuffer()
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
 // TrackedFilesInDirs reports all index-tracked file paths under relDirs.
 func TrackedFilesInDirs(dir string, relDirs []string) (map[string]bool, error) {
 	tracked := make(map[string]bool)
 	if len(relDirs) == 0 {
 		return tracked, nil
 	}
+
+	prefixes := make([]string, 0, len(relDirs))
+	for _, d := range relDirs {
+		clean := strings.TrimSuffix(filepath.ToSlash(d), "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		prefixes = append(prefixes, clean)
+	}
+	if len(prefixes) == 0 {
+		return tracked, nil
+	}
+
+	if IsIgnoreCase(dir) {
+		cmd := gitCommand(dir, "--literal-pathspecs", "ls-files", "-z")
+		var stdout bytes.Buffer
+		stderr := newStderrBuffer()
+		cmd.Stdout = &stdout
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		for _, entry := range bytes.Split(stdout.Bytes(), []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			s := string(entry)
+			for _, p := range prefixes {
+				if len(s) > len(p) && s[len(p)] == '/' && strings.EqualFold(s[:len(p)], p) {
+					tracked[s] = true
+					break
+				}
+			}
+		}
+		return tracked, nil
+	}
+
 	const batchSize = 200
-	for start := 0; start < len(relDirs); start += batchSize {
+	for start := 0; start < len(prefixes); start += batchSize {
 		end := start + batchSize
-		if end > len(relDirs) {
-			end = len(relDirs)
+		if end > len(prefixes) {
+			end = len(prefixes)
 		}
 		args := make([]string, 0, 4+(end-start))
 		args = append(args, "--literal-pathspecs", "ls-files", "-z", "--")
-		for _, d := range relDirs[start:end] {
-			clean := strings.TrimSuffix(filepath.ToSlash(d), "/")
-			if clean == "" || clean == "." {
-				continue
-			}
+		for _, clean := range prefixes[start:end] {
 			args = append(args, clean+"/")
-		}
-		if len(args) == 4 {
-			continue
 		}
 		cmd := gitCommand(dir, args...)
 		var stdout bytes.Buffer
