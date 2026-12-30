@@ -14,10 +14,15 @@ import (
 	"github.com/20TIET04/envguard/internal/gitutil"
 )
 
-// maxIgnoreLineBytes bounds a single .envguardignore line to the same 5 MiB
-// limit enforced for the entire file, preventing bufio.Scanner's default 64 KiB
-// token cap from silently truncating subsequent ignore rules.
-const maxIgnoreLineBytes = maxFileSizeBytes
+const (
+	// maxIgnoreLineBytes bounds a single .envguardignore line to the same 5 MiB
+	// limit enforced for the entire file, preventing bufio.Scanner's default 64 KiB
+	// token cap from silently truncating subsequent ignore rules.
+	maxIgnoreLineBytes = maxFileSizeBytes
+	// maxIgnorePatterns bounds the number of active patterns loaded from
+	// .envguardignore to prevent CPU/memory DoS during O(files * patterns) matching.
+	maxIgnorePatterns = 10_000
+)
 
 type IgnoreMatcher struct {
 	patterns []string
@@ -76,6 +81,9 @@ func LoadIgnoreMatcherFromReader(r io.Reader) (*IgnoreMatcher, error) {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if len(m.patterns) >= maxIgnorePatterns {
+			return nil, fmt.Errorf(".envguardignore pattern count exceeds limit (%d)", maxIgnorePatterns)
 		}
 		line = strings.TrimPrefix(filepath.ToSlash(line), "./")
 		m.patterns = append(m.patterns, line)

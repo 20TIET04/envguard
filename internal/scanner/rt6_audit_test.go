@@ -547,3 +547,27 @@ func TestMultilineIgnoreAntiSmuggling(t *testing.T) {
 		})
 	}
 }
+
+func TestIgnoreMatcherPatternCapFailsClosed(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < maxIgnorePatterns; i++ {
+		b.WriteString("file_pattern.txt\n")
+	}
+	if _, err := LoadIgnoreMatcherFromReader(strings.NewReader(b.String())); err != nil {
+		t.Fatalf("expected exact maxIgnorePatterns (%d) to succeed, got %v", maxIgnorePatterns, err)
+	}
+
+	b.WriteString("one_too_many.txt\n")
+	if _, err := LoadIgnoreMatcherFromReader(strings.NewReader(b.String())); err == nil {
+		t.Fatalf("EG-RT6-08: expected LoadIgnoreMatcherFromReader to fail closed above %d patterns", maxIgnorePatterns)
+	}
+
+	// End-to-end ScanDir must fail closed on oversized pattern count.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".envguardignore"), []byte(b.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanDir(dir); err == nil {
+		t.Fatalf("EG-RT6-08: expected ScanDir to fail closed when .envguardignore exceeds pattern limit")
+	}
+}

@@ -14,6 +14,10 @@ import (
 
 const zeroGitSHA = "0000000000000000000000000000000000000000"
 
+// maxHistoryPathRecords caps accumulated (blobSHA, path) records in HistoryBlobs
+// to bound memory usage on huge repositories (failing closed on overflow).
+var maxHistoryPathRecords = 1_000_000
+
 type HistoryPath struct {
 	Path   string
 	Commit string
@@ -69,6 +73,7 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 	byBlob := make(map[string]map[string]string)
 	var order []string
 	currentCommit := ""
+	totalPathRecords := 0
 
 	br := bufio.NewReaderSize(stdout, 64*1024)
 	readNULToken := func() (string, bool, error) {
@@ -156,6 +161,13 @@ func HistoryBlobs(repoRoot string, maxCommits int) ([]HistoryBlob, error) {
 			pathMap = make(map[string]string)
 			byBlob[newSHA] = pathMap
 			order = append(order, newSHA)
+		}
+		if _, exists := pathMap[filePath]; !exists {
+			totalPathRecords++
+			if totalPathRecords > maxHistoryPathRecords {
+				scanErr = fmt.Errorf("git history path record count exceeds limit (%d); rerun with --max-commits to bound history scan", maxHistoryPathRecords)
+				break
+			}
 		}
 		// git log walks newest-to-oldest, so overwriting records the oldest commit for this path.
 		pathMap[filePath] = currentCommit
