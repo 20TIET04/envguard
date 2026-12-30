@@ -365,3 +365,82 @@ func TestPlaceholderDelimitedSegmentDoesNotSuppressRealSecrets(t *testing.T) {
 		}
 	})
 }
+
+func TestDockerComposeHygieneBypasses(t *testing.T) {
+	t.Run("duplicate services blocks and duplicate service keys are all inspected", func(t *testing.T) {
+		compose := `
+services:
+  benign:
+    image: alpine
+services:
+  evil:
+    image: alpine
+    privileged: false
+    privileged: true
+    network_mode: bridge
+    network_mode: host
+`
+		findings, err := CheckDockerComposeReaderWithOptions(strings.NewReader(compose), "docker-compose.yml", ScanOptions{})
+		if err != nil {
+			t.Fatalf("CheckDockerComposeReaderWithOptions failed: %v", err)
+		}
+		if !hasFinding(findings, "docker-compose.yml", "HYGIENE-DOCKER-PRIVILEGED") {
+			t.Errorf("EG-RT6-06: expected HYGIENE-DOCKER-PRIVILEGED in second services block, got %+v", findings)
+		}
+		if !hasFinding(findings, "docker-compose.yml", "HYGIENE-DOCKER-HOST-NETWORK") {
+			t.Errorf("EG-RT6-06: expected HYGIENE-DOCKER-HOST-NETWORK in second services block, got %+v", findings)
+		}
+	})
+
+	t.Run("normalized docker.sock volume mount paths and Compose var defaults are caught", func(t *testing.T) {
+		compose := `
+services:
+  a:
+    image: alpine
+    volumes:
+      - "/var/run/./docker.sock:/tmp/s1"
+      - "/var/tmp/../run//docker.sock:/tmp/s2"
+      - "///run/docker.sock:/tmp/s3"
+      - "${SOCK:-/var/run/./docker.sock}:/tmp/s4"
+      - type: bind
+        source: "${SOCK2:-/var/tmp/../run/docker.sock}"
+        target: /tmp/s5
+  b:
+    image: alpine
+    privileged: "${PRIV:-true}"
+    network_mode: "${NET_MODE-host}"
+    environment:
+      POSTGRES_PASSWORD: "${DB_PASS:-admin}"
+    build:
+      context: .
+      args:
+        - "ADMIN_PASSWORD=${ARG_PASS:-123456}"
+`
+		findings, err := CheckDockerComposeReaderWithOptions(strings.NewReader(compose), "docker-compose.yml", ScanOptions{})
+		if err != nil {
+			t.Fatalf("CheckDockerComposeReaderWithOptions failed: %v", err)
+		}
+		sockCount := 0
+		weakCount := 0
+		for _, f := range findings {
+			if f.RuleID == "HYGIENE-DOCKER-SOCKET" {
+				sockCount++
+			}
+			if f.RuleID == "HYGIENE-WEAK-PASSWORD" {
+				weakCount++
+			}
+		}
+		if sockCount < 5 {
+			t.Errorf("EG-RT6-06: expected 5 HYGIENE-DOCKER-SOCKET findings, got %d (%+v)", sockCount, findings)
+		}
+		if !hasFinding(findings, "docker-compose.yml", "HYGIENE-DOCKER-PRIVILEGED") {
+			t.Errorf("EG-RT6-06: expected HYGIENE-DOCKER-PRIVILEGED for ${PRIV:-true}, got %+v", findings)
+		}
+		if !hasFinding(findings, "docker-compose.yml", "HYGIENE-DOCKER-HOST-NETWORK") {
+			t.Errorf("EG-RT6-06: expected HYGIENE-DOCKER-HOST-NETWORK for ${NET_MODE-host}, got %+v", findings)
+		}
+		if weakCount < 2 {
+			t.Errorf("EG-RT6-06: expected 2 HYGIENE-WEAK-PASSWORD findings for env/args defaults, got %d (%+v)", weakCount, findings)
+		}
+	})
+}

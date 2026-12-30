@@ -498,15 +498,20 @@ func checkDockerComposeReaderWithSink(r io.Reader, displayPath string, opts Scan
 		}
 
 		rootEntries := yamlMappingEntries(root, state, 0)
-		var servicesNode *yaml.Node
+		foundServices := false
 		for _, e := range rootEntries {
-			if strings.EqualFold(strings.TrimSpace(e.key.Value), "services") {
-				servicesNode = resolveYAMLAlias(e.val)
+			if state.truncated || state.budget <= 0 {
+				state.truncated = true
 				break
 			}
-		}
-
-		if servicesNode != nil && servicesNode.Kind == yaml.MappingNode {
+			if !strings.EqualFold(strings.TrimSpace(e.key.Value), "services") {
+				continue
+			}
+			servicesNode := resolveYAMLAlias(e.val)
+			if servicesNode == nil || servicesNode.Kind != yaml.MappingNode {
+				continue
+			}
+			foundServices = true
 			for _, svcEntry := range yamlMappingEntries(servicesNode, state, 0) {
 				if state.truncated || state.budget <= 0 {
 					state.truncated = true
@@ -517,6 +522,8 @@ func checkDockerComposeReaderWithSink(r io.Reader, displayPath string, opts Scan
 					inspectComposeService(svcNode, lines, displayPath, opts, emit, state)
 				}
 			}
+		}
+		if foundServices {
 			continue
 		}
 
@@ -847,7 +854,7 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 
 		switch keyName {
 		case "privileged":
-			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(valNode.Value), "true") {
+			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(resolveComposeScalarValue(valNode.Value), "true") {
 				if !isYAMLNodeIgnored("HYGIENE-DOCKER-PRIVILEGED", opts, entry.val, entry.key, entryFlowComment) {
 					emit(Finding{
 						File:        displayPath,
@@ -862,7 +869,7 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 			}
 
 		case "network_mode":
-			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(valNode.Value), "host") {
+			if valNode.Kind == yaml.ScalarNode && strings.EqualFold(resolveComposeScalarValue(valNode.Value), "host") {
 				if !isYAMLNodeIgnored("HYGIENE-DOCKER-HOST-NETWORK", opts, entry.val, entry.key, entryFlowComment) {
 					emit(Finding{
 						File:        displayPath,
@@ -917,12 +924,45 @@ func inspectComposeService(svcNode *yaml.Node, lines []string, displayPath strin
 	}
 }
 
+func resolveComposeScalarValue(s string) string {
+	v := strings.TrimSpace(s)
+	v = resolveComposeVarDefault(v)
+	v = expandComposeVarDefaults(v)
+	return strings.Trim(strings.TrimSpace(v), `"'`)
+}
+
 func matchDockerSocketPath(s string) (string, bool) {
-	if strings.Contains(s, "/var/run/docker.sock") {
-		return "/var/run/docker.sock", true
+	candidates := []string{s}
+	if expanded := expandComposeVarDefaults(s); expanded != s {
+		candidates = append(candidates, expanded)
 	}
-	if strings.Contains(s, "/run/docker.sock") {
-		return "/run/docker.sock", true
+	for _, cand := range candidates {
+		if strings.Contains(cand, "/var/run/docker.sock") {
+			return "/var/run/docker.sock", true
+		}
+		if strings.Contains(cand, "/run/docker.sock") {
+			return "/run/docker.sock", true
+		}
+		fields := strings.FieldsFunc(cand, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\r', '\n', ':', '=', '"', '\'', ',', ';', '(', ')', '[', ']', '{', '}':
+				return true
+			default:
+				return false
+			}
+		})
+		for _, tok := range fields {
+			if !strings.Contains(tok, "/") {
+				continue
+			}
+			cleaned := path.Clean(tok)
+			if cleaned == "/var/run/docker.sock" || strings.HasSuffix(cleaned, "/var/run/docker.sock") {
+				return "/var/run/docker.sock", true
+			}
+			if cleaned == "/run/docker.sock" || strings.HasSuffix(cleaned, "/run/docker.sock") {
+				return "/run/docker.sock", true
+			}
+		}
 	}
 	return "", false
 }
@@ -1063,9 +1103,18 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 				ml = scalarSourceLines(envVal, lines)
 			}
 
-			// Direct key: weak_password check (covers block, flow, alias, and block scalar values).
+			// Direct key: weak_password check (covers block, flow, alias, block scalar, and ${VAR:-default} values).
 			trimmedVal := strings.TrimSpace(envVal.Value)
-			if weakPasswordKeyPattern.MatchString(envKey) && isWeakPasswordValue(trimmedVal) {
+			resolvedVal := resolveComposeScalarValue(trimmedVal)
+			matchedWeakVal := ""
+			if weakPasswordKeyPattern.MatchString(envKey) {
+				if isWeakPasswordValue(trimmedVal) {
+					matchedWeakVal = trimmedVal
+				} else if isWeakPasswordValue(resolvedVal) {
+					matchedWeakVal = resolvedVal
+				}
+			}
+			if matchedWeakVal != "" {
 				lineNum := nodeLine(e.val, e.key)
 				if len(ml) > 0 {
 					for _, sl := range ml {
@@ -1076,7 +1125,7 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 					}
 				}
 				if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-					emit(weakPasswordFinding(displayPath, lineNum, envKey, ":", trimmedVal))
+					emit(weakPasswordFinding(displayPath, lineNum, envKey, ":", matchedWeakVal))
 				}
 				continue
 			}
@@ -1090,12 +1139,14 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 						emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
 						foundSocket = true
 					}
-					for _, m := range weakPasswordPattern.FindAllStringSubmatch(sl.text, -1) {
-						if len(m) < 4 {
-							continue
+					for _, cand := range composeTextCandidates(sl.text) {
+						for _, m := range weakPasswordPattern.FindAllStringSubmatch(cand, -1) {
+							if len(m) < 4 {
+								continue
+							}
+							emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
+							foundWeak = true
 						}
-						emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
-						foundWeak = true
 					}
 				}
 			}
@@ -1108,11 +1159,13 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 				}
 			}
 			if !foundWeak && !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-				for _, m := range weakPasswordPattern.FindAllStringSubmatch(envVal.Value, -1) {
-					if len(m) < 4 {
-						continue
+				for _, cand := range composeTextCandidates(envVal.Value) {
+					for _, m := range weakPasswordPattern.FindAllStringSubmatch(cand, -1) {
+						if len(m) < 4 {
+							continue
+						}
+						emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
 					}
-					emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
 				}
 			}
 		}
@@ -1147,12 +1200,14 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 							emit(dockerSocketFinding(displayPath, sl.lineNum, sock))
 							foundSocket = true
 						}
-						for _, m := range weakPasswordPattern.FindAllStringSubmatch(sl.text, -1) {
-							if len(m) < 4 {
-								continue
+						for _, cand := range composeTextCandidates(sl.text) {
+							for _, m := range weakPasswordPattern.FindAllStringSubmatch(cand, -1) {
+								if len(m) < 4 {
+									continue
+								}
+								emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
+								foundWeak = true
 							}
-							emit(weakPasswordFinding(displayPath, sl.lineNum, m[1], m[2], m[3]))
-							foundWeak = true
 						}
 					}
 				}
@@ -1167,28 +1222,53 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 			}
 
 			if !foundWeak {
-				if k, v, hasEq := strings.Cut(val, "="); hasEq {
-					k = strings.TrimSpace(k)
-					v = strings.Trim(strings.TrimSpace(v), `"'`)
-					if weakPasswordKeyPattern.MatchString(k) && isWeakPasswordValue(v) {
-						if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-							emit(weakPasswordFinding(displayPath, lineNum, k, "=", v))
+				directMatched := false
+				for _, cand := range composeTextCandidates(val) {
+					if k, v, hasEq := strings.Cut(cand, "="); hasEq {
+						k = strings.TrimSpace(k)
+						vRaw := strings.Trim(strings.TrimSpace(v), `"'`)
+						vResolved := resolveComposeScalarValue(vRaw)
+						matchedVal := ""
+						if weakPasswordKeyPattern.MatchString(k) {
+							if isWeakPasswordValue(vRaw) {
+								matchedVal = vRaw
+							} else if isWeakPasswordValue(vResolved) {
+								matchedVal = vResolved
+							}
 						}
-						continue
+						if matchedVal != "" {
+							if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
+								emit(weakPasswordFinding(displayPath, lineNum, k, "=", matchedVal))
+							}
+							directMatched = true
+							break
+						}
 					}
+				}
+				if directMatched {
+					continue
 				}
 
 				if !isYAMLNodeIgnored("HYGIENE-WEAK-PASSWORD", opts, commentNodes...) {
-					for _, m := range weakPasswordPattern.FindAllStringSubmatch(val, -1) {
-						if len(m) < 4 {
-							continue
+					for _, cand := range composeTextCandidates(val) {
+						for _, m := range weakPasswordPattern.FindAllStringSubmatch(cand, -1) {
+							if len(m) < 4 {
+								continue
+							}
+							emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
 						}
-						emit(weakPasswordFinding(displayPath, lineNum, m[1], m[2], m[3]))
 					}
 				}
 			}
 		}
 	}
+}
+
+func composeTextCandidates(s string) []string {
+	if expanded := expandComposeVarDefaults(s); expanded != s {
+		return []string{s, expanded}
+	}
+	return []string{s}
 }
 
 func inspectComposeGenericScalars(
