@@ -282,9 +282,10 @@ var (
 		"placeholder", "replace_me", "replace-me",
 		"insert_here",
 	}
-	// Delimited match keeps S3cr3tplaceholder!9 flagged.
+	// Delimited match keeps S3cr3tplaceholder!9 flagged. Group 1 captures only the
+	// marker text so surrounding delimiters remain available when stripping adjacent markers.
 	delimitedPlaceholderPattern = regexp.MustCompile(
-		`(?i)(?:^|[_\-./:\s])(?:your[_-]api[_-]key|your[_-]secret|your[_-]token|your[_-]password|placeholder|replace[_-]me|insert_here)(?:$|[_\-./:\s])`,
+		`(?i)(?:^|[_\-./:\s])((?:your[_-]api[_-]key|your[_-]secret|your[_-]token|your[_-]password|placeholder|replace[_-]me|insert_here))(?:$|[_\-./:\s])`,
 	)
 )
 
@@ -316,6 +317,103 @@ func isExactPlaceholder(val string) bool {
 	return false
 }
 
+// nonPlaceholderChunks strips all delimited placeholder markers from v (after
+// stripping any known provider token prefix so prefixes like "pscale_tkn_" or
+// "glc_eyJ" are not mistaken for random secret material) and returns the
+// remaining trimmed non-empty chunks alongside whether any marker matched.
+func nonPlaceholderChunks(v string) ([]string, bool) {
+	if body := stripProviderTokenPrefix(v); body != v {
+		if chunks, ok := extractNonPlaceholderChunks(body); ok {
+			return chunks, true
+		}
+	}
+	return extractNonPlaceholderChunks(v)
+}
+
+func extractNonPlaceholderChunks(v string) ([]string, bool) {
+	cur := v
+	matched := false
+	for {
+		loc := delimitedPlaceholderPattern.FindStringSubmatchIndex(cur)
+		if loc == nil {
+			break
+		}
+		matched = true
+		cur = cur[:loc[2]] + "\x00" + cur[loc[3]:]
+	}
+	if !matched {
+		return nil, false
+	}
+	rawParts := strings.Split(cur, "\x00")
+	chunks := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		trimmed := strings.Trim(part, "_-./: \t\r\n")
+		if trimmed != "" {
+			chunks = append(chunks, trimmed)
+		}
+	}
+	return chunks, true
+}
+
+func hasDigitAndHexLetter(s string) bool {
+	hasDigit, hasHexLetter := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hasHexLetter = true
+		}
+	}
+	return hasDigit && hasHexLetter
+}
+
+func chunkLooksLikeRealSecret(s string) bool {
+	if len(s) == 0 || isSlugLikeIdentifier(s) {
+		return false
+	}
+	if hasHighEntropyHexSegment(s) {
+		return true
+	}
+	if isHexString(s) {
+		return len(s) >= 24 && hasDigitAndHexLetter(s) && ShannonEntropy(s) >= 3.2
+	}
+	if len(s) >= 12 && hasRandomSegment(s) {
+		return true
+	}
+	if len(s) < 16 {
+		return false
+	}
+	entropy := ShannonEntropy(s)
+	classes, hasSpecial := charClassCount(s)
+	if len(s) < 20 {
+		return classes >= 3 && (hasSpecial || entropy >= 3.8) && entropy >= 3.6
+	}
+	if hasSpecial && classes >= 3 {
+		return entropy >= 3.6
+	}
+	return entropy >= 4.1
+}
+
+func hasRealSecretRemainder(chunks []string) bool {
+	nonSlug := make([]string, 0, len(chunks))
+	for _, c := range chunks {
+		if isSlugLikeIdentifier(c) {
+			continue
+		}
+		if chunkLooksLikeRealSecret(c) {
+			return true
+		}
+		nonSlug = append(nonSlug, c)
+	}
+	if len(nonSlug) > 1 {
+		if chunkLooksLikeRealSecret(strings.Join(nonSlug, "")) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLikelyPlaceholder(val string) bool {
 	v := strings.TrimSpace(val)
 	if v == "" {
@@ -324,7 +422,11 @@ func isLikelyPlaceholder(val string) bool {
 	if isRepeatedX(strings.ToLower(v)) {
 		return true
 	}
-	return delimitedPlaceholderPattern.MatchString(v)
+	chunks, hasMarker := nonPlaceholderChunks(v)
+	if !hasMarker {
+		return false
+	}
+	return !hasRealSecretRemainder(chunks)
 }
 
 // templateReferencePatterns describe explicit, balanced template/variable
@@ -698,6 +800,9 @@ func isValidAuthHeaderSecret(secret string) bool {
 	if isLikelyPlaceholder(tok) || isTemplateReference(tok) || isLikelyCodeIdentifier(tok) {
 		return false
 	}
+	if chunks, hasMarker := nonPlaceholderChunks(tok); hasMarker && hasRealSecretRemainder(chunks) {
+		return true
+	}
 	return ShannonEntropy(tok) >= 3.0
 }
 
@@ -719,12 +824,12 @@ func stripProviderTokenPrefix(secret string) string {
 }
 
 func isValidPrefixedProviderToken(secret string) bool {
-	if isLikelyPlaceholder(secret) {
-		return false
-	}
 	body := stripProviderTokenPrefix(secret)
 	if isLikelyPlaceholder(body) {
 		return false
+	}
+	if chunks, hasMarker := nonPlaceholderChunks(body); hasMarker && hasRealSecretRemainder(chunks) {
+		return true
 	}
 	return ShannonEntropy(body) >= 2.5
 }
@@ -835,8 +940,9 @@ func DetectHighEntropySecrets(line string) []string {
 		entropy := ShannonEntropy(val)
 		classes, hasSpecial := charClassCount(val)
 		isSecret := false
-
-		if isHexString(val) {
+		if chunks, hasMarker := nonPlaceholderChunks(val); hasMarker && hasRealSecretRemainder(chunks) {
+			isSecret = true
+		} else if isHexString(val) {
 			isSecret = len(val) >= 24 && entropy >= 3.2
 		} else if hasHighEntropyHexSegment(val) {
 			isSecret = true

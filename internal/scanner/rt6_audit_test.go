@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/20TIET04/envguard/internal/gitutil"
@@ -193,6 +194,79 @@ func TestScanDirTrackedVenvAndPOSIXBackslashPaths(t *testing.T) {
 		}
 		if !hasFinding(findings, "Vendor/secret.go", "AWS-ACCESS-KEY") {
 			t.Errorf("EG-RT6-03: expected finding for Vendor/secret.go on case-insensitive FS, got %+v", findings)
+		}
+	})
+}
+
+func TestPlaceholderDelimitedSegmentDoesNotSuppressRealSecrets(t *testing.T) {
+	rules := DefaultRules()
+
+	t.Run("real high-entropy secrets with delimited placeholder segment are flagged", func(t *testing.T) {
+		lines := []string{
+			`API_SECRET = "placeholder_A9fK2mP7qR4vW8zB3nL6"`,
+			`API_SECRET = "A9fK2mP7qR4vW8zB3nL6_replace_me"`,
+			`API_SECRET = "A9fK2mP7_placeholder_qR4vW8zB3nL6"`,
+			`API_SECRET = "placeholder_placeholder_placeholder_A9fK2mP7qR4vW8zB3nL6"`,
+			`API_SECRET = "placeholder_4f8a9c2e1b7d6f0a3c5e8b2d"`,
+		}
+		for _, line := range lines {
+			if _, ok := DetectHighEntropySecret(line); !ok {
+				t.Errorf("EG-RT6-04: expected high-entropy secret to be detected for %s", line)
+			}
+		}
+	})
+
+	t.Run("Authorization Bearer tokens with delimited placeholder segment are flagged", func(t *testing.T) {
+		lines := []string{
+			`Authorization: Bearer placeholder.` + `eyJhbGciOiJIUzI1NiJ9.` + `A9fK2mP7qR4vW8zB3nL6`,
+			`Authorization: Bearer ` + `replace_me_A9fK2mP7qR4vW8zB3nL6sA`,
+		}
+		for _, line := range lines {
+			findings, err := scanReaderWithOptions(strings.NewReader(line+"\n"), "req.http", rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("ScanReader failed: %v", err)
+			}
+			if len(findings) == 0 {
+				t.Errorf("EG-RT6-04: expected Authorization Bearer finding for %s", line)
+			}
+		}
+	})
+
+	t.Run("prefixed provider tokens with delimited placeholder segment are flagged while real placeholders stay suppressed", func(t *testing.T) {
+		realTokens := []string{
+			`TOKEN = "` + `sb_secret_` + `placeholder_A9fK2mP7qR4vW8zB3nL6"`,
+			`TOKEN = "` + `pscale_tkn_` + `replace_me_A9fK2mP7qR4vW8zB3nL6"`,
+			`TOKEN = "` + `lin_api_` + `placeholder_A9fK2mP7qR4vW8zB3nL6"`,
+			`TOKEN = "` + `glc_` + `eyJplaceholder_A9fK2mP7qR4vW8zB3nL6sA2c"`,
+			`TOKEN = "` + `dp.pt.` + `placeholder.A9fK2mP7qR4vW8zB3nL6sA"`,
+		}
+		for _, line := range realTokens {
+			findings, err := scanReaderWithOptions(strings.NewReader(line+"\n"), "cfg.go", rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("ScanReader failed: %v", err)
+			}
+			if len(findings) == 0 {
+				t.Errorf("EG-RT6-04: expected prefixed provider token finding for %s", line)
+			}
+		}
+
+		purePlaceholders := []string{
+			`TOKEN = "` + `sb_secret_` + `your_secret_placeholder_1234567890"`,
+			`TOKEN = "` + `pscale_tkn_` + `replace_me_with_your_token_1234567890abcd"`,
+			`TOKEN = "` + `lin_api_` + `your_api_key_placeholder_123456789012345"`,
+			`TOKEN = "` + `glc_` + `eyJplaceholder_replace_me_1234567890"`,
+			`API_KEY = "your_api_key_placeholder_9876543210"`,
+			`PASSWORD = "your_password_here_placeholder"`,
+			`API_KEY = "xxxxxxxxxxxxxxxx"`,
+		}
+		for _, line := range purePlaceholders {
+			findings, err := scanReaderWithOptions(strings.NewReader(line+"\n"), "cfg.go", rules, ScanOptions{})
+			if err != nil {
+				t.Fatalf("ScanReader failed: %v", err)
+			}
+			if len(findings) != 0 {
+				t.Errorf("EG-RT6-04: expected pure placeholder to stay suppressed for %s, got %+v", line, findings)
+			}
 		}
 	})
 }
