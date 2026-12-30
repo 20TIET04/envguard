@@ -239,7 +239,18 @@ func TestV164InitAncestorSymlinkGlobalAndBinaryFallback(t *testing.T) {
 		}
 		runGitCmdTest(t, repo, "add", "leak.txt")
 
-		minimalEnv := []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_GLOBAL=" + emptyGlobal}
+		gitBin, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatalf("exec.LookPath(git): %v", err)
+		}
+		if abs, err := filepath.Abs(gitBin); err == nil {
+			gitBin = abs
+		}
+		gitOnlyDir := t.TempDir()
+		if err := os.Symlink(gitBin, filepath.Join(gitOnlyDir, "git")); err != nil {
+			t.Fatalf("symlink git: %v", err)
+		}
+		minimalEnv := []string{"PATH=" + gitOnlyDir + ":/usr/bin:/bin", "GIT_CONFIG_GLOBAL=" + emptyGlobal}
 		hookCmd := exec.Command("/bin/sh", hookPath)
 		hookCmd.Dir = repo
 		hookCmd.Env = minimalEnv
