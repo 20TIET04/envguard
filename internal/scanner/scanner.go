@@ -550,12 +550,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			if tf.size == 0 {
 				continue
 			}
-			entries = append(entries, fileEntry{
-				fullPath: tf.fullPath,
-				relPath:  tf.relPath,
-				relSlash: tf.relSlash,
-				size:     tf.size,
-			})
+			entries = append(entries, fileEntry(tf))
 			if !seenGitCheck[tf.relSlash] {
 				seenGitCheck[tf.relSlash] = true
 				gitCheckPaths = append(gitCheckPaths, tf.relSlash)
