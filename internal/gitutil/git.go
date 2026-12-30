@@ -749,3 +749,44 @@ func TrackedFiles(dir string, relPaths []string) (map[string]bool, error) {
 	}
 	return tracked, nil
 }
+
+// TrackedFilesInDirs reports all index-tracked file paths under relDirs.
+func TrackedFilesInDirs(dir string, relDirs []string) (map[string]bool, error) {
+	tracked := make(map[string]bool)
+	if len(relDirs) == 0 {
+		return tracked, nil
+	}
+	const batchSize = 200
+	for start := 0; start < len(relDirs); start += batchSize {
+		end := start + batchSize
+		if end > len(relDirs) {
+			end = len(relDirs)
+		}
+		args := make([]string, 0, 4+(end-start))
+		args = append(args, "--literal-pathspecs", "ls-files", "-z", "--")
+		for _, d := range relDirs[start:end] {
+			clean := strings.TrimSuffix(filepath.ToSlash(d), "/")
+			if clean == "" || clean == "." {
+				continue
+			}
+			args = append(args, clean+"/")
+		}
+		if len(args) == 4 {
+			continue
+		}
+		cmd := gitCommand(dir, args...)
+		var stdout bytes.Buffer
+		stderr := newStderrBuffer()
+		cmd.Stdout = &stdout
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		for _, entry := range bytes.Split(stdout.Bytes(), []byte{0}) {
+			if len(entry) > 0 {
+				tracked[string(entry)] = true
+			}
+		}
+	}
+	return tracked, nil
+}
