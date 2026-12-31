@@ -1,15 +1,26 @@
 package scanner
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	maxGitConfigFileBytes    = 1 << 20 // 1 MiB
-	maxGitConfigIncludeDepth = 10
+	maxGitConfigFileBytes                  = 1 << 20 // 1 MiB
+	maxGitConfigIncludeDepth               = 10
+	maxGitHubActionsCredConfigBytes        = 16 << 10 // 16 KiB
+	gitHubActionsContainerRunnerTempPrefix = "/github/runner_temp/"
+)
+
+var (
+	gitHubActionsCredConfigNamePattern = regexp.MustCompile(`^git-credentials-[0-9a-fA-F-]{8,64}\.config$`)
+	gitHubActionsHTTPSectionPattern    = regexp.MustCompile(`^\[(?i:http)(?:\s+"[^"\\]+")?\]$`)
 )
 
 // extractGitConfigIncludePaths parses Git config bytes in pure Go and extracts
@@ -213,6 +224,177 @@ func isIncludedPathAllowedInRepo(cleanTarget string, insp *dotGitInspection) boo
 	return false
 }
 
+func hasDotDotPathSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeGitHubActionsCredentialsConfig(data []byte) bool {
+	if bytes.IndexByte(data, 0x00) != -1 || !utf8.Valid(data) {
+		return false
+	}
+
+	inHTTPSection := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.ContainsRune(line, '\r') {
+			return false
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasSuffix(line, "\\") || strings.HasSuffix(trimmed, "\\") {
+			return false
+		}
+		if trimmed[0] == '#' || trimmed[0] == ';' {
+			continue
+		}
+		if trimmed[0] == '[' {
+			if !gitHubActionsHTTPSectionPattern.MatchString(trimmed) {
+				return false
+			}
+			inHTTPSection = true
+			continue
+		}
+		if !inHTTPSection {
+			return false
+		}
+		eqIdx := strings.IndexByte(trimmed, '=')
+		if eqIdx < 0 {
+			return false
+		}
+		key := strings.TrimSpace(trimmed[:eqIdx])
+		if !strings.EqualFold(key, "extraheader") {
+			return false
+		}
+	}
+	return true
+}
+
+func readAndVerifyGitHubActionsCredsFile(cleanRunnerTemp, baseName string) (os.FileInfo, bool) {
+	if !gitHubActionsCredConfigNamePattern.MatchString(baseName) {
+		return nil, false
+	}
+	runnerTempInfo, err := os.Lstat(cleanRunnerTemp)
+	if err != nil || runnerTempInfo.Mode()&os.ModeSymlink != 0 || !runnerTempInfo.IsDir() {
+		return nil, false
+	}
+
+	root, err := os.OpenRoot(cleanRunnerTemp)
+	if err != nil {
+		return nil, false
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(baseName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+
+	data, err := readRegularFileLimitedInRoot(root, baseName, maxGitHubActionsCredConfigBytes)
+	if err != nil || !isSafeGitHubActionsCredentialsConfig(data) {
+		return nil, false
+	}
+	return info, true
+}
+
+func isAllowedGitHubActionsCredentialsInclude(rawInc, cleanTarget string) bool {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return false
+	}
+	runnerTemp := os.Getenv("RUNNER_TEMP")
+	if runnerTemp == "" || !filepath.IsAbs(runnerTemp) {
+		return false
+	}
+	if hasDotDotPathSegment(rawInc) {
+		return false
+	}
+
+	parentDir := filepath.Dir(cleanTarget)
+	parentInfo, err := os.Lstat(parentDir)
+	if err != nil || parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return false
+	}
+
+	cleanRunnerTemp := filepath.Clean(runnerTemp)
+	runnerTempInfo, err := os.Lstat(cleanRunnerTemp)
+	if err != nil || runnerTempInfo.Mode()&os.ModeSymlink != 0 || !runnerTempInfo.IsDir() {
+		return false
+	}
+	if !os.SameFile(parentInfo, runnerTempInfo) {
+		return false
+	}
+
+	baseName := filepath.Base(cleanTarget)
+	_, ok := readAndVerifyGitHubActionsCredsFile(cleanRunnerTemp, baseName)
+	return ok
+}
+
+func isAllowedGitHubActionsContainerCredentialsInclude(rawInc, rawTarget, cleanTarget string) bool {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return false
+	}
+	runnerTemp := os.Getenv("RUNNER_TEMP")
+	if runnerTemp == "" || !filepath.IsAbs(runnerTemp) {
+		return false
+	}
+	if hasDotDotPathSegment(rawInc) {
+		return false
+	}
+	if !strings.HasPrefix(rawInc, gitHubActionsContainerRunnerTempPrefix) {
+		return false
+	}
+	baseName := strings.TrimPrefix(rawInc, gitHubActionsContainerRunnerTempPrefix)
+	if baseName == "" || strings.ContainsAny(baseName, "/\\") {
+		return false
+	}
+
+	hostInfo, ok := readAndVerifyGitHubActionsCredsFile(filepath.Clean(runnerTemp), baseName)
+	if !ok {
+		return false
+	}
+
+	if !filepath.IsAbs(rawTarget) {
+		if err := rejectSymlinkPWD(); err != nil {
+			return false
+		}
+	}
+	_ = cleanTarget
+
+	prefixes := RawPathPrefixes(rawTarget)
+	for idx, comp := range prefixes {
+		isFinal := idx == len(prefixes)-1
+		info, err := os.Lstat(comp)
+		if err != nil {
+			return errors.Is(err, os.ErrNotExist)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !isFinal && IsAllowedSystemSymlinkAncestor(comp, false) {
+				continue
+			}
+			return false
+		}
+		if !isFinal {
+			if !info.IsDir() {
+				return false
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() || !os.SameFile(info, hostInfo) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // validateGitConfigForScan inspects .git/config (and config.worktree /
 // commondir/config) and all [include]/[includeIf] targets as bounded regular
 // files confined within the repository before invoking any read-only git
@@ -332,7 +514,16 @@ func inspectGitConfigRecursive(cleanCfgPath, displayPath string, insp *dotGitIns
 		}
 
 		if enforceRepoContainment {
+			if strings.HasPrefix(inc, gitHubActionsContainerRunnerTempPrefix) {
+				if isAllowedGitHubActionsContainerCredentialsInclude(inc, rawTarget, cleanTarget) {
+					continue
+				}
+				return fmt.Errorf("security error: refusing unverified GitHub Actions container git config include %q (%s) in %s", inc, cleanTarget, displayPath)
+			}
 			if !isIncludedPathAllowedInRepo(cleanTarget, insp) {
+				if isAllowedGitHubActionsCredentialsInclude(inc, cleanTarget) {
+					continue
+				}
 				return fmt.Errorf("security error: refusing out-of-repo git config include %q (%s) in %s", inc, cleanTarget, displayPath)
 			}
 			info, err := rejectSymlinkTarget(rawTarget, true)
