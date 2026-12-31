@@ -514,8 +514,11 @@ func inspectGitConfigRecursive(cleanCfgPath, displayPath string, insp *dotGitIns
 		}
 
 		if enforceRepoContainment {
-			if isAllowedGitHubActionsContainerCredentialsInclude(inc, rawTarget, cleanTarget) {
-				continue
+			if strings.HasPrefix(inc, gitHubActionsContainerRunnerTempPrefix) {
+				if isAllowedGitHubActionsContainerCredentialsInclude(inc, rawTarget, cleanTarget) {
+					continue
+				}
+				return fmt.Errorf("security error: refusing unverified GitHub Actions container git config include %q (%s) in %s", inc, cleanTarget, displayPath)
 			}
 			if !isIncludedPathAllowedInRepo(cleanTarget, insp) {
 				if isAllowedGitHubActionsCredentialsInclude(inc, cleanTarget) {
