@@ -466,3 +466,246 @@ func TestGitHubActionsCredentialsIncludeInitModePreserved(t *testing.T) {
 		assertNoCredLeakInError(t, err)
 	})
 }
+
+func TestGitHubActionsContainerCredentialsInclude(t *testing.T) {
+	validContent := "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic " + "dGVzdA==" + "\n"
+	containerCredPath := "/github/runner_temp/" + testGHAValidCredFilename
+
+	t.Run("positive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			sectionHeader string
+		}{
+			{
+				name:          "includeIf gitdir",
+				sectionHeader: "[includeIf \"gitdir:./\"]",
+			},
+			{
+				name:          "include",
+				sectionHeader: "[include]",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, origCfg := newGHACredTestRepo(t)
+				runnerTemp := t.TempDir()
+				credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+				if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("GITHUB_ACTIONS", "true")
+				t.Setenv("RUNNER_TEMP", runnerTemp)
+
+				writeGHACredIncludeConfig(t, repo, origCfg, tc.sectionHeader, containerCredPath)
+				assertReadOnlyScansSucceed(t, repo)
+			})
+		}
+	})
+
+	t.Run("negative/missing host file", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/GITHUB_ACTIONS unset", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/GITHUB_ACTIONS false", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "false")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/RUNNER_TEMP relative", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", "relative/runner_temp")
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/dotdot traversal", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", "/github/runner_temp/sub/../"+testGHAValidCredFilename)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/nested sub directory", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", "/github/runner_temp/sub/"+testGHAValidCredFilename)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/non-matching filename", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, "evil.config")
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", "/github/runner_temp/evil.config")
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/backslash in container path", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", `/github/runner_temp\\`+testGHAValidCredFilename)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/double slash in container path", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", "/github/runner_temp//"+testGHAValidCredFilename)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/symlinked host file", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		realFile := filepath.Join(runnerTemp, "real.config")
+		if err := os.WriteFile(realFile, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		linkFile := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.Symlink(realFile, linkFile); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/unsafe host content", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		unsafeContent := validContent + "[core]\n\thooksPath = /tmp/evil\n"
+		if err := os.WriteFile(credPath, []byte(unsafeContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+		assertReadOnlyScansFailClosed(t, repo)
+	})
+
+	t.Run("negative/shadowed file in repo .git/github/runner_temp", func(t *testing.T) {
+		repo, origCfg := newGHACredTestRepo(t)
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		shadowDir := filepath.Join(repo, ".git", "github", "runner_temp")
+		if err := os.MkdirAll(shadowDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		shadowFile := filepath.Join(shadowDir, testGHAValidCredFilename)
+		if err := os.WriteFile(shadowFile, []byte("[core]\n\thooksPath = /tmp/evil\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+		writeGHACredIncludeConfig(t, repo, origCfg, "[include]", containerCredPath)
+
+		if runtime.GOOS == "windows" {
+			assertReadOnlyScansFailClosed(t, repo)
+		} else {
+			if isAllowedGitHubActionsContainerCredentialsInclude(containerCredPath, shadowFile, filepath.Clean(shadowFile)) {
+				t.Fatalf("expected shadowed target %s not matching RUNNER_TEMP host file to be rejected", shadowFile)
+			}
+		}
+	})
+
+	t.Run("negative/symlinked on-disk parent or leaf", func(t *testing.T) {
+		runnerTemp := t.TempDir()
+		credPath := filepath.Join(runnerTemp, testGHAValidCredFilename)
+		if err := os.WriteFile(credPath, []byte(validContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RUNNER_TEMP", runnerTemp)
+
+		realParent := filepath.Join(t.TempDir(), "real_github")
+		if err := os.MkdirAll(filepath.Join(realParent, "runner_temp"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		linkParent := filepath.Join(t.TempDir(), "link_github")
+		if err := os.Symlink(realParent, linkParent); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		symParentTarget := filepath.Join(linkParent, "runner_temp", testGHAValidCredFilename)
+		if isAllowedGitHubActionsContainerCredentialsInclude(containerCredPath, symParentTarget, filepath.Clean(symParentTarget)) {
+			t.Fatalf("expected symlinked parent target %s to be rejected", symParentTarget)
+		}
+
+		symLeafDir := filepath.Join(t.TempDir(), "github", "runner_temp")
+		if err := os.MkdirAll(symLeafDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		symLeafTarget := filepath.Join(symLeafDir, testGHAValidCredFilename)
+		if err := os.Symlink(credPath, symLeafTarget); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if isAllowedGitHubActionsContainerCredentialsInclude(containerCredPath, symLeafTarget, filepath.Clean(symLeafTarget)) {
+			t.Fatalf("expected symlinked leaf target %s to be rejected", symLeafTarget)
+		}
+	})
+}

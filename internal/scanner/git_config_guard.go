@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,14 +12,15 @@ import (
 )
 
 const (
-	maxGitConfigFileBytes           = 1 << 20 // 1 MiB
-	maxGitConfigIncludeDepth        = 10
-	maxGitHubActionsCredConfigBytes = 16 << 10 // 16 KiB
+	maxGitConfigFileBytes                  = 1 << 20 // 1 MiB
+	maxGitConfigIncludeDepth               = 10
+	maxGitHubActionsCredConfigBytes        = 16 << 10 // 16 KiB
+	gitHubActionsContainerRunnerTempPrefix = "/github/runner_temp/"
 )
 
 var (
-	gitHubActionsCredConfigNamePattern = regexp.MustCompile("^git-credentials-[0-9a-fA-F-]{8,64}\\.config$")
-	gitHubActionsHTTPSectionPattern    = regexp.MustCompile("^\\[(?i:http)(?:\\s+\"[^\"\\\\]+\")?\\]$")
+	gitHubActionsCredConfigNamePattern = regexp.MustCompile(`^git-credentials-[0-9a-fA-F-]{8,64}\.config$`)
+	gitHubActionsHTTPSectionPattern    = regexp.MustCompile(`^\[(?i:http)(?:\s+"[^"\\]+")?\]$`)
 )
 
 // extractGitConfigIncludePaths parses Git config bytes in pure Go and extracts
@@ -276,6 +278,33 @@ func isSafeGitHubActionsCredentialsConfig(data []byte) bool {
 	return true
 }
 
+func readAndVerifyGitHubActionsCredsFile(cleanRunnerTemp, baseName string) (os.FileInfo, bool) {
+	if !gitHubActionsCredConfigNamePattern.MatchString(baseName) {
+		return nil, false
+	}
+	runnerTempInfo, err := os.Lstat(cleanRunnerTemp)
+	if err != nil || runnerTempInfo.Mode()&os.ModeSymlink != 0 || !runnerTempInfo.IsDir() {
+		return nil, false
+	}
+
+	root, err := os.OpenRoot(cleanRunnerTemp)
+	if err != nil {
+		return nil, false
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(baseName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+
+	data, err := readRegularFileLimitedInRoot(root, baseName, maxGitHubActionsCredConfigBytes)
+	if err != nil || !isSafeGitHubActionsCredentialsConfig(data) {
+		return nil, false
+	}
+	return info, true
+}
+
 func isAllowedGitHubActionsCredentialsInclude(rawInc, cleanTarget string) bool {
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		return false
@@ -304,21 +333,66 @@ func isAllowedGitHubActionsCredentialsInclude(rawInc, cleanTarget string) bool {
 	}
 
 	baseName := filepath.Base(cleanTarget)
-	if !gitHubActionsCredConfigNamePattern.MatchString(baseName) {
+	_, ok := readAndVerifyGitHubActionsCredsFile(cleanRunnerTemp, baseName)
+	return ok
+}
+
+func isAllowedGitHubActionsContainerCredentialsInclude(rawInc, rawTarget, cleanTarget string) bool {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return false
+	}
+	runnerTemp := os.Getenv("RUNNER_TEMP")
+	if runnerTemp == "" || !filepath.IsAbs(runnerTemp) {
+		return false
+	}
+	if hasDotDotPathSegment(rawInc) {
+		return false
+	}
+	if !strings.HasPrefix(rawInc, gitHubActionsContainerRunnerTempPrefix) {
+		return false
+	}
+	baseName := strings.TrimPrefix(rawInc, gitHubActionsContainerRunnerTempPrefix)
+	if baseName == "" || strings.ContainsAny(baseName, "/\\") {
 		return false
 	}
 
-	root, err := os.OpenRoot(cleanRunnerTemp)
-	if err != nil {
+	hostInfo, ok := readAndVerifyGitHubActionsCredsFile(filepath.Clean(runnerTemp), baseName)
+	if !ok {
 		return false
 	}
-	defer root.Close()
 
-	data, err := readRegularFileLimitedInRoot(root, baseName, maxGitHubActionsCredConfigBytes)
-	if err != nil {
-		return false
+	if !filepath.IsAbs(rawTarget) {
+		if err := rejectSymlinkPWD(); err != nil {
+			return false
+		}
 	}
-	return isSafeGitHubActionsCredentialsConfig(data)
+	_ = cleanTarget
+
+	prefixes := RawPathPrefixes(rawTarget)
+	for idx, comp := range prefixes {
+		isFinal := idx == len(prefixes)-1
+		info, err := os.Lstat(comp)
+		if err != nil {
+			return errors.Is(err, os.ErrNotExist)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !isFinal && IsAllowedSystemSymlinkAncestor(comp, false) {
+				continue
+			}
+			return false
+		}
+		if !isFinal {
+			if !info.IsDir() {
+				return false
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() || !os.SameFile(info, hostInfo) {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // validateGitConfigForScan inspects .git/config (and config.worktree /
@@ -440,6 +514,9 @@ func inspectGitConfigRecursive(cleanCfgPath, displayPath string, insp *dotGitIns
 		}
 
 		if enforceRepoContainment {
+			if isAllowedGitHubActionsContainerCredentialsInclude(inc, rawTarget, cleanTarget) {
+				continue
+			}
 			if !isIncludedPathAllowedInRepo(cleanTarget, insp) {
 				if isAllowedGitHubActionsCredentialsInclude(inc, cleanTarget) {
 					continue
