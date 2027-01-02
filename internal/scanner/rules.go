@@ -80,7 +80,7 @@ var compiledDefaultRules = []Rule{
 	{
 		ID:          "AWS-SECRET-KEY",
 		Description: "AWS Secret Access Key detected",
-		Pattern:     regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key["']?\s*(?::=|:|=)\s*["']?([A-Za-z0-9/+=]{40})["']?`),
+		Pattern:     regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key(?:"""|'''|["'\x60])?\s*(?::=|:|=)\s*(?:"""|'''|["'\x60])?([A-Za-z0-9/+=]{40})(?:"""|'''|["'\x60])?`),
 		Severity:    SeverityCritical,
 		SecretGroup: 1,
 	},
@@ -250,7 +250,7 @@ var compiledDefaultRules = []Rule{
 	{
 		ID:          "AUTH-HEADER-SECRET",
 		Description: "Hardcoded Authorization header credential detected",
-		Pattern:     regexp.MustCompile(`(?i)\bAuthorization["']?\s*(?::=|:|=)\s*["']?((?:Bearer\s+[A-Za-z0-9._~+/=-]{20,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}))`),
+		Pattern:     regexp.MustCompile(`(?i)\bAuthorization(?:"""|'''|["'\x60])?\s*(?::=|:|=)\s*(?:"""|'''|["'\x60])?((?:Bearer\s+[A-Za-z0-9._~+/=-]{20,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}))`),
 		Severity:    SeverityHigh,
 		SecretGroup: 1,
 	},
@@ -275,7 +275,7 @@ func DefaultRules() []Rule {
 }
 
 var (
-	suspiciousAssignPattern = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|credential)[A-Za-z0-9_-]*|(?:[A-Za-z0-9_-]*[_-])?auth(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?|[A-Za-z0-9_-]+(?-i:Auth)(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?)["']?\s*(?::=|:|=)\s*["']?([A-Za-z0-9+/=_\-!@#$%^&*~?.]{16,})["']?`)
+	suspiciousAssignPattern = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|credential)[A-Za-z0-9_-]*|(?:[A-Za-z0-9_-]*[_-])?auth(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?|[A-Za-z0-9_-]+(?-i:Auth)(?:[_-][A-Za-z0-9_-]*|(?-i:[A-Z][A-Za-z0-9_-]*))?)(?:"""|'''|["'\x60])?\s*(?::=|:|=)\s*(?:"""|'''|["'\x60])?([A-Za-z0-9+/=_\-!@#$%^&*~?.]{16,})(?:"""|'''|["'\x60])?`)
 	placeholderMarkers      = []string{
 		"your_api_key", "your-api-key", "your_secret", "your-secret",
 		"your_token", "your-token", "your_password", "your-password",

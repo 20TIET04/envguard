@@ -207,16 +207,17 @@ func readBoundedGitControlLine(parentCleanDir, fileName, displayPath string) (st
 }
 
 type dotGitInspection struct {
-	parentDir      string
-	atTargetDir    bool
-	isRegularFile  bool
-	dotGitInfo     os.FileInfo
-	rawGitDir      string
-	cleanGitDir    string
-	gitDirInfo     os.FileInfo
-	hasCommonDir   bool
-	cleanCommonDir string
-	commonDirInfo  os.FileInfo
+	parentDir            string
+	atTargetDir          bool
+	isRegularFile        bool
+	dotGitInfo           os.FileInfo
+	rawGitDir            string
+	cleanGitDir          string
+	gitDirInfo           os.FileInfo
+	hasCommonDir         bool
+	cleanCommonDir       string
+	commonDirInfo        os.FileInfo
+	hasLocalExcludesFile bool
 }
 
 func validateCommondirIfPresent(rawGitDir string) (string, os.FileInfo, bool, error) {

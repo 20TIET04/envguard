@@ -23,7 +23,9 @@ var (
 	dockerPrivilegedPattern  = regexp.MustCompile(`(?i)^\s*privileged\s*:\s*true\b`)
 	dockerHostNetworkPattern = regexp.MustCompile(`(?i)^\s*network_mode\s*:\s*["']?host["']?\b`)
 	weakPasswordKeyPattern   = regexp.MustCompile(`(?i)^[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*$`)
-	weakPasswordPattern      = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)["']?\s*([:=])\s*["']?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)["']?(?:[,;\s}\]]|$)`)
+	weakPasswordPattern      = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret)[A-Za-z0-9_.-]*)(?:"""|'''|["'\x60])?\s*([:=])\s*(?:"""|'''|["'\x60])?(admin|root|password|1234|12345|123456|12345678|postgres|mysql|mongo|redis|secret|changeme|default|test|qwerty)(?:"""|'''|["'\x60])?(?:[,;\s}\]]|$)`)
+	pemBeginMarkerPattern    = regexp.MustCompile(`-----BEGIN [A-Za-z0-9 _.-]+-----`)
+	pemEndMarkerPattern      = regexp.MustCompile(`-----END [A-Za-z0-9 _.-]+-----`)
 )
 
 var weakPasswordValues = map[string]bool{
@@ -260,8 +262,13 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 	trackedMap := map[string]bool{}
 	var giCache *gitignoreCache
 	if isRepo {
+		disableExcludesFile := opts.NoIgnore || (dotGitInsp != nil && dotGitInsp.hasLocalExcludesFile)
 		var ignErr error
-		ignoredMap, ignErr = gitutil.IgnoredFiles(cleanRoot, envRelPaths)
+		if disableExcludesFile {
+			ignoredMap, ignErr = gitutil.IgnoredFilesWithoutExcludesFile(cleanRoot, envRelPaths)
+		} else {
+			ignoredMap, ignErr = gitutil.IgnoredFiles(cleanRoot, envRelPaths)
+		}
 		if ignErr != nil {
 			errs = append(errs, ignErr)
 		}
@@ -278,7 +285,14 @@ func checkConfigHygieneInRoot(cleanRoot string, rootFS *os.Root, matcher *Ignore
 			} else {
 				trackedMap = tm
 			}
-			if nm, nErr := ignoredFilesNoIndex(cleanRoot, unignored); nErr != nil {
+			var nm map[string]bool
+			var nErr error
+			if disableExcludesFile {
+				nm, nErr = gitutil.IgnoredFilesNoIndexWithoutExcludesFile(cleanRoot, unignored)
+			} else {
+				nm, nErr = ignoredFilesNoIndex(cleanRoot, unignored)
+			}
+			if nErr != nil {
 				errs = append(errs, nErr)
 			} else {
 				ignoredNoIndexMap = nm
@@ -1254,7 +1268,7 @@ func inspectComposeEnvOrArgs(node *yaml.Node, lines []string, displayPath string
 				for _, cand := range composeTextCandidates(val) {
 					if k, v, hasEq := strings.Cut(cand, "="); hasEq {
 						k = strings.TrimSpace(k)
-						vRaw := strings.Trim(strings.TrimSpace(v), `"'`)
+						vRaw := strings.Trim(strings.TrimSpace(v), "\"'`")
 						vResolved := resolveComposeScalarValue(vRaw)
 						matchedVal := ""
 						if weakPasswordKeyPattern.MatchString(k) {
@@ -1899,16 +1913,113 @@ func buildEnvDriftFinding(relDir, exampleFile string, envKeys, exampleKeys map[s
 	}
 }
 
+func hasUnclosedPEMBegin(s string) bool {
+	locs := pemBeginMarkerPattern.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return false
+	}
+	lastBeginEnd := locs[len(locs)-1][1]
+	return !pemEndMarkerPattern.MatchString(s[lastBeginEnd:])
+}
+
+func scanClosingQuoteOnLine(s, delim string) bool {
+	if delim == `"""` || delim == `'''` {
+		for i := 0; i+len(delim) <= len(s); i++ {
+			if delim == `"""` && s[i] == '\\' {
+				i++
+				continue
+			}
+			if strings.HasPrefix(s[i:], delim) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(delim) != 1 {
+		return true
+	}
+	q := delim[0]
+	for i := 0; i < len(s); i++ {
+		if q == '"' && s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == q {
+			return true
+		}
+	}
+	return false
+}
+
+func unclosedOpeningQuoteFromValue(valPart string) string {
+	if strings.HasPrefix(valPart, `"""`) {
+		if !scanClosingQuoteOnLine(valPart[3:], `"""`) {
+			return `"""`
+		}
+		return ""
+	}
+	if strings.HasPrefix(valPart, `'''`) {
+		if !scanClosingQuoteOnLine(valPart[3:], `'''`) {
+			return `'''`
+		}
+		return ""
+	}
+	if len(valPart) > 0 && (valPart[0] == '"' || valPart[0] == '\'' || valPart[0] == '`') {
+		d := valPart[:1]
+		if !scanClosingQuoteOnLine(valPart[1:], d) {
+			return d
+		}
+	}
+	return ""
+}
+
 func parseEnvKeysFromText(text []byte) (map[string]bool, error) {
+	text = bytes.TrimPrefix(text, []byte{0xEF, 0xBB, 0xBF})
 	keys := make(map[string]bool)
 	lines, err := readAllLines(bytes.NewReader(text))
 	if err != nil {
 		return nil, err
 	}
+	openDelim := ""
+	inPEMBlock := false
 	for _, raw := range lines {
+		if openDelim != "" {
+			if scanClosingQuoteOnLine(raw, openDelim) {
+				openDelim = ""
+			}
+			continue
+		}
+		if inPEMBlock {
+			if pemEndMarkerPattern.MatchString(raw) {
+				inPEMBlock = false
+			}
+			continue
+		}
+
+		trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\xef\xbb\xbf"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
 		key, _, ok := parseEnvAssignment(raw)
-		if ok && key != "" {
-			keys[key] = true
+		if !ok || key == "" {
+			if hasUnclosedPEMBegin(trimmed) {
+				inPEMBlock = true
+			}
+			continue
+		}
+		keys[key] = true
+
+		line := trimmed
+		if len(line) > 6 && strings.EqualFold(line[:6], "export") && (line[6] == ' ' || line[6] == '\t') {
+			line = strings.TrimSpace(line[6:])
+		}
+		if eqIdx := strings.IndexByte(line, '='); eqIdx > 0 {
+			valPart := strings.TrimLeft(line[eqIdx+1:], " \t")
+			openDelim = unclosedOpeningQuoteFromValue(valPart)
+			if openDelim == "" && hasUnclosedPEMBegin(valPart) {
+				inPEMBlock = true
+			}
 		}
 	}
 	return keys, nil
@@ -2176,8 +2287,27 @@ func matchGitignorePattern(pattern string, anchored, dirOnly bool, subRel string
 	return false
 }
 
+func isValidEnvKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
-	line := strings.TrimSpace(rawLine)
+	line := strings.TrimSpace(strings.TrimPrefix(rawLine, "\xef\xbb\xbf"))
 	if line == "" || strings.HasPrefix(line, "#") {
 		return "", "", false
 	}
@@ -2190,7 +2320,7 @@ func parseEnvAssignment(rawLine string) (key, value string, ok bool) {
 		return "", "", false
 	}
 	key = strings.TrimSpace(line[:eqIdx])
-	if key == "" {
+	if !isValidEnvKey(key) {
 		return "", "", false
 	}
 
