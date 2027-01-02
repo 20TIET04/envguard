@@ -29,14 +29,11 @@ type extractedGitConfigPaths struct {
 	attributesFiles []string
 }
 
-// extractGitConfigIncludePaths parses Git config bytes in pure Go and extracts
+// extractGitConfigGuardPaths parses Git config bytes in pure Go and extracts
 // every `path = ...` value declared inside `[include]` or `[includeIf ...]`
 // sections (including inline declarations after `]`, quoted values with
-// leading/trailing whitespace, UTF-8 BOM prefixes, and line continuations).
-func extractGitConfigIncludePaths(data []byte) []string {
-	return extractGitConfigGuardPaths(data).includePaths
-}
-
+// leading/trailing whitespace, UTF-8 BOM prefixes, and line continuations),
+// plus core.excludesFile and core.attributesFile values.
 func extractGitConfigGuardPaths(data []byte) extractedGitConfigPaths {
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 
