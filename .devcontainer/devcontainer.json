@@ -1,7 +1,7 @@
 {
   "name": "OpenCode Cloud",
-  "postCreateCommand": "curl -fsSL https://opencode.ai | bash",
-  "postAttachCommand": "nohup $HOME/.opencode/bin/opencode web --port 4096 --hostname 0.0.0.0 > /tmp/opencode.log 2>&1 &",
+  "postCreateCommand": "npm install -g @opencode/cli",
+  "postAttachCommand": "nohup opencode web --port 4096 --hostname 0.0.0.0 > /tmp/opencode.log 2>&1 &",
   "portsAttributes": {
     "4096": {
       "label": "OpenCode Server",
