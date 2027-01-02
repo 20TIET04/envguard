@@ -1,7 +1,7 @@
 {
   "name": "OpenCode Cloud",
   "postCreateCommand": "npm install -g @opencode/cli",
-  "postAttachCommand": "nohup opencode web --port 4096 --hostname 0.0.0.0 > /tmp/opencode.log 2>&1 &",
+  "postStartCommand": "nohup opencode serve --hostname 0.0.0.0 --port 4096 > /tmp/opencode.log 2>&1 &",
   "portsAttributes": {
     "4096": {
       "label": "OpenCode Server",
