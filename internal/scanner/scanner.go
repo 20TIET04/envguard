@@ -566,9 +566,14 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 	var giCache *gitignoreCache
 
 	if isRepo {
+		disableExcludesFile := opts.NoIgnore || (dotGitInsp != nil && dotGitInsp.hasLocalExcludesFile)
 		if len(gitCheckPaths) > 0 {
 			var ignErr error
-			ignored, ignErr = gitutil.IgnoredFiles(cleanRoot, gitCheckPaths)
+			if disableExcludesFile {
+				ignored, ignErr = gitutil.IgnoredFilesWithoutExcludesFile(cleanRoot, gitCheckPaths)
+			} else {
+				ignored, ignErr = gitutil.IgnoredFiles(cleanRoot, gitCheckPaths)
+			}
 			if ignErr != nil {
 				scanErrs = append(scanErrs, ignErr)
 			}
@@ -585,7 +590,14 @@ func ScanDirWithOptions(root string, opts ScanOptions) ([]Finding, error) {
 			} else {
 				trackedMap = tm
 			}
-			if nm, nErr := ignoredFilesNoIndex(cleanRoot, unignoredEnvs); nErr != nil {
+			var nm map[string]bool
+			var nErr error
+			if disableExcludesFile {
+				nm, nErr = gitutil.IgnoredFilesNoIndexWithoutExcludesFile(cleanRoot, unignoredEnvs)
+			} else {
+				nm, nErr = ignoredFilesNoIndex(cleanRoot, unignoredEnvs)
+			}
+			if nErr != nil {
 				scanErrs = append(scanErrs, nErr)
 			} else {
 				ignoredNoIndexMap = nm

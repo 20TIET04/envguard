@@ -702,16 +702,24 @@ func IndexFileContent(repoRoot, relPath string) ([]byte, bool, error) {
 }
 
 func IgnoredFiles(dir string, relPaths []string) (map[string]bool, error) {
-	return checkIgnoredFiles(dir, relPaths, false)
+	return checkIgnoredFiles(dir, relPaths, false, false)
+}
+
+func IgnoredFilesWithoutExcludesFile(dir string, relPaths []string) (map[string]bool, error) {
+	return checkIgnoredFiles(dir, relPaths, false, true)
 }
 
 // IgnoredFilesNoIndex checks .gitignore rules without excluding already-tracked
 // files, allowing callers to tell if a tracked file is already listed in .gitignore.
 func IgnoredFilesNoIndex(dir string, relPaths []string) (map[string]bool, error) {
-	return checkIgnoredFiles(dir, relPaths, true)
+	return checkIgnoredFiles(dir, relPaths, true, false)
 }
 
-func checkIgnoredFiles(dir string, relPaths []string, noIndex bool) (map[string]bool, error) {
+func IgnoredFilesNoIndexWithoutExcludesFile(dir string, relPaths []string) (map[string]bool, error) {
+	return checkIgnoredFiles(dir, relPaths, true, true)
+}
+
+func checkIgnoredFiles(dir string, relPaths []string, noIndex, disableExcludesFile bool) (map[string]bool, error) {
 	ignored := make(map[string]bool)
 	if len(relPaths) == 0 {
 		return ignored, nil
@@ -722,7 +730,11 @@ func checkIgnoredFiles(dir string, relPaths []string, noIndex bool) (map[string]
 		normalized[i] = filepath.ToSlash(p)
 	}
 
-	args := []string{"check-ignore"}
+	var args []string
+	if disableExcludesFile {
+		args = append(args, "-c", "core.excludesFile=")
+	}
+	args = append(args, "check-ignore")
 	if noIndex {
 		args = append(args, "--no-index")
 	}
